@@ -8,12 +8,12 @@ use ty_project::metadata::{
 };
 
 use crate::logging::Verbosity;
-use py_checked_exceptions::{AnalysisExtension, Entrypoint};
+use ruff_extras::{AnalysisExtension, Entrypoint};
 
 #[derive(Debug, Parser)]
 #[command(
     author,
-    name = "py-checked-exceptions",
+    name = "ruff-extras",
     about = "Static-analysize tool for making sure you document your exceptions."
 )]
 pub struct Cli {
@@ -61,18 +61,18 @@ pub(crate) struct CheckCommand {
 
     /// Path to the Python environment.
     ///
-    /// py-checked-exceptions uses the Python environment to resolve type information and third-party dependencies.
+    /// ruff-extras uses the Python environment to resolve type information and third-party dependencies.
     ///
-    /// If not specified, py-checked-exceptions will attempt to infer it from the `VIRTUAL_ENV` or `CONDA_PREFIX`
+    /// If not specified, ruff-extras will attempt to infer it from the `VIRTUAL_ENV` or `CONDA_PREFIX`
     /// environment variables, or discover a `.venv` directory in the project root or working
     /// directory.
     ///
-    /// If a path to a Python interpreter is provided, e.g., `.venv/bin/python3`, py-checked-exceptions will attempt to
+    /// If a path to a Python interpreter is provided, e.g., `.venv/bin/python3`, ruff-extras will attempt to
     /// find an environment two directories up from the interpreter's path, e.g., `.venv`. At this
-    /// time, py-checked-exceptions does not invoke the interpreter to determine the location of the environment. This
-    /// means that py-checked-exceptions will not resolve dynamic executables such as a shim.
+    /// time, ruff-extras does not invoke the interpreter to determine the location of the environment. This
+    /// means that ruff-extras will not resolve dynamic executables such as a shim.
     ///
-    /// py-checked-exceptions will search in the resolved environment's `site-packages` directories for type
+    /// ruff-extras will search in the resolved environment's `site-packages` directories for type
     /// information and third-party imports.
     #[arg(long, value_name = "PATH")]
     pub(crate) python: Option<SystemPathBuf>,
@@ -255,48 +255,37 @@ mod tests {
 
     #[test]
     fn analysis_gap_output_is_opt_in() {
-        let cli = Cli::try_parse_from(["py-checked-exceptions", "check"]).unwrap();
+        let cli = Cli::try_parse_from(["ruff-extras", "check"]).unwrap();
         let Command::Check(check) = cli.command;
         assert_eq!(check.analysis_gaps, None);
     }
 
     #[test]
     fn analysis_gap_output_defaults_to_summary() {
-        let cli = Cli::try_parse_from(["py-checked-exceptions", "check", "--show-analysis-gaps"])
-            .unwrap();
+        let cli = Cli::try_parse_from(["ruff-extras", "check", "--show-analysis-gaps"]).unwrap();
         let Command::Check(check) = cli.command;
         assert_eq!(check.analysis_gaps, Some(AnalysisGapOutput::Summary));
     }
 
     #[test]
     fn analysis_gap_output_accepts_full() {
-        let cli = Cli::try_parse_from([
-            "py-checked-exceptions",
-            "check",
-            "--show-analysis-gaps=full",
-        ])
-        .unwrap();
+        let cli =
+            Cli::try_parse_from(["ruff-extras", "check", "--show-analysis-gaps=full"]).unwrap();
         let Command::Check(check) = cli.command;
         assert_eq!(check.analysis_gaps, Some(AnalysisGapOutput::Full));
     }
 
     #[test]
     fn accepts_fastapi_extension() {
-        let cli = Cli::try_parse_from(["py-checked-exceptions", "check", "--extension", "fastapi"])
-            .unwrap();
+        let cli = Cli::try_parse_from(["ruff-extras", "check", "--extension", "fastapi"]).unwrap();
         let Command::Check(check) = cli.command;
         assert_eq!(check.extensions, vec![AnalysisExtension::Fastapi]);
     }
 
     #[test]
     fn accepts_fastapi_route_entrypoint() {
-        let cli = Cli::try_parse_from([
-            "py-checked-exceptions",
-            "check",
-            "--entrypoint",
-            "fastapi:route",
-        ])
-        .unwrap();
+        let cli =
+            Cli::try_parse_from(["ruff-extras", "check", "--entrypoint", "fastapi:route"]).unwrap();
         let Command::Check(check) = cli.command;
         assert_eq!(check.entrypoints, vec![Entrypoint::FastapiRoute]);
     }

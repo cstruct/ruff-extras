@@ -96,21 +96,21 @@ jobs:
             release-${{ matrix.os }}-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-
 
       - name: Build release binary
-        run: cargo build --locked --release --bin py-checked-exceptions --target "$TARGET"
+        run: cargo build --locked --release --bin ruff-extras --target "$TARGET"
 
       - name: Smoke test release binary
-        run: '"target/$TARGET/release/py-checked-exceptions" --help'
+        run: '"target/$TARGET/release/ruff-extras" --help'
 
       - name: Stage archive contents
         run: |
-          archive="py-checked-exceptions-$TAG_NAME-$TARGET"
+          archive="ruff-extras-$TAG_NAME-$TARGET"
           mkdir -p "dist/$archive"
-          cp "target/$TARGET/release/py-checked-exceptions" "dist/$archive/"
+          cp "target/$TARGET/release/ruff-extras" "dist/$archive/"
           cp README.md LICENSE "dist/$archive/"
 
       - name: Package binary
         run: |
-          archive="py-checked-exceptions-$TAG_NAME-$TARGET"
+          archive="ruff-extras-$TAG_NAME-$TARGET"
           tar -czf "dist/$archive.tar.gz" -C dist "$archive"
 
       - name: Upload release archive

@@ -1,11 +1,11 @@
 [package]
-name = "py-checked-exceptions"
+name = "ruff-extras"
 version = "0.1.0"
 edition = "2024"
 license-file = "LICENSE"
 description = "A static analyzer that enforces exception documentation in Python code"
-homepage = "https://github.com/cstruct/py-checked-exceptions"
-repository = "https://github.com/cstruct/py-checked-exceptions"
+homepage = "https://github.com/DigitalDiabetesAnalytics/ruff-extras"
+repository = "https://github.com/DigitalDiabetesAnalytics/ruff-extras"
 readme = "README.md"
 keywords = ["python", "static-analysis"]
 categories = ["command-line-utilities"]

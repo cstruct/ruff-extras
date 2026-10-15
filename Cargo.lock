@@ -1353,39 +1353,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "py-checked-exceptions"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "clearscreen",
- "colored",
- "crossbeam",
- "get-size2",
- "indicatif",
- "itertools",
- "jiff",
- "rayon",
- "ruff_db",
- "ruff_memory_usage",
- "ruff_python_ast",
- "ruff_ranged_value",
- "ruff_source_file",
- "ruff_text_size",
- "salsa",
- "serde",
- "toml",
- "tracing",
- "tracing-flame",
- "tracing-subscriber",
- "ty_module_resolver",
- "ty_project",
- "ty_python_core",
- "ty_python_semantic",
- "ty_static",
-]
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1541,6 +1508,39 @@ name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+
+[[package]]
+name = "ruff-extras"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "clearscreen",
+ "colored",
+ "crossbeam",
+ "get-size2",
+ "indicatif",
+ "itertools",
+ "jiff",
+ "rayon",
+ "ruff_db",
+ "ruff_memory_usage",
+ "ruff_python_ast",
+ "ruff_ranged_value",
+ "ruff_source_file",
+ "ruff_text_size",
+ "salsa",
+ "serde",
+ "toml",
+ "tracing",
+ "tracing-flame",
+ "tracing-subscriber",
+ "ty_module_resolver",
+ "ty_project",
+ "ty_python_core",
+ "ty_python_semantic",
+ "ty_static",
+]
 
 [[package]]
 name = "ruff_annotate_snippets"

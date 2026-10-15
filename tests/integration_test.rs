@@ -3,16 +3,16 @@ use ruff_source_file::LineIndex;
 use std::env::current_dir;
 
 use itertools::{EitherOrBoth, Itertools};
-use py_checked_exceptions::{
-    AnalysisEvent, AnalysisExtension, AnalysisGapKind, AnalysisOptions, ContextManagerEffect,
-    ContextManagerEffectRule, Entrypoint, analyze_project, analyze_project_with_gaps,
-    analyze_project_with_options, resolve_absolute_module_path,
-};
 use ruff_db::{
     diagnostic::Diagnostic,
     files::system_path_to_file,
     source::source_text,
     system::{OsSystem, SystemPath, SystemPathBuf},
+};
+use ruff_extras::{
+    AnalysisEvent, AnalysisExtension, AnalysisGapKind, AnalysisOptions, ContextManagerEffect,
+    ContextManagerEffectRule, Entrypoint, analyze_project, analyze_project_with_gaps,
+    analyze_project_with_options, resolve_absolute_module_path,
 };
 use ty_project::{Db, ProjectDatabase, ProjectMetadata};
 

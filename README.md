@@ -1,4 +1,4 @@
-# py-checked-exceptions
+# ruff-extras
 
 A static analyzer that enforces exception documentation in Python code. It verifies that all raised exceptions are documented in Google-style docstrings and flags docstring exceptions that are never actually raised. Optional extensions add framework-specific behavior. Built upon the excellent foundation provided by [Ruff and Ty](https://github.com/astral-sh/ruff).
 
@@ -6,8 +6,8 @@ A static analyzer that enforces exception documentation in Python code. It verif
 
 ## Installation
 
-Download the archive for your platform from [GitHub Releases](https://github.com/cstruct/py-checked-exceptions/releases),
-extract it, and put `py-checked-exceptions` on your `PATH`.
+Download the archive for your platform from [GitHub Releases](https://github.com/DigitalDiabetesAnalytics/ruff-extras/releases),
+extract it, and put `ruff-extras` on your `PATH`.
 
 | Platform | Archive target |
 | --- | --- |
@@ -23,14 +23,14 @@ To build from source, use nightly Rust:
 
 ```bash
 rustup toolchain install nightly-2026-04-11 --profile minimal
-cargo +nightly-2026-04-11 install --locked --git https://github.com/cstruct/py-checked-exceptions.git
+cargo +nightly-2026-04-11 install --locked --git https://github.com/DigitalDiabetesAnalytics/ruff-extras.git
 ```
 
 ## Usage
 
 To check your project simply run the CLI from the root of the project:
 ```console
-> py-checked-exceptions check --output-format concise --target-exceptions module.path.MyBaseException
+> ruff-extras check --output-format concise --target-exceptions module.path.MyBaseException
 src/foo.py:55:25: error[raise] Raises undocumented error MySpecificException
 Found 1 diagnostic
 ```
@@ -46,7 +46,7 @@ Generic exception specializations are tracked independently. For example, an exc
 Project configuration can be stored in `pyproject.toml`:
 
 ```toml
-[tool.py-checked-exceptions]
+[tool.ruff-extras]
 target-exceptions = ["package.errors.BaseError"]
 extensions = ["fastapi"]
 python = ".venv"
@@ -58,7 +58,7 @@ show-analysis-gaps = "summary"
 respect-ignore-files = true
 exclude = ["generated", "tests/fixtures/**"]
 
-[[tool.py-checked-exceptions.context-manager-effects]]
+[[tool.ruff-extras.context-manager-effects]]
 function = "onetwo.base.error.suppress_api_error"
 exception-parameter = "error_type"
 effect = "optional"
@@ -77,7 +77,7 @@ them, but does not require them to be documented.
 ```
 Check a project for errors documenting errors
 
-Usage: py-checked-exceptions check [OPTIONS] [PATH]...
+Usage: ruff-extras check [OPTIONS] [PATH]...
 
 Arguments:
   [PATH]...
@@ -104,17 +104,17 @@ Options:
       --python <PATH>
           Path to the Python environment.
 
-          py-checked-exceptions uses the Python environment to resolve type information and third-party dependencies.
+          ruff-extras uses the Python environment to resolve type information and third-party dependencies.
 
-          If not specified, py-checked-exceptions will attempt to infer it from the `VIRTUAL_ENV` or `CONDA_PREFIX`
+          If not specified, ruff-extras will attempt to infer it from the `VIRTUAL_ENV` or `CONDA_PREFIX`
           environment variables, or discover a `.venv` directory in the project root or working directory.
 
-          If a path to a Python interpreter is provided, e.g., `.venv/bin/python3`, py-checked-exceptions will attempt to find
-          an environment two directories up from the interpreter's path, e.g., `.venv`. At this time, py-checked-exceptions
-          does not invoke the interpreter to determine the location of the environment. This means that py-checked-exceptions
+          If a path to a Python interpreter is provided, e.g., `.venv/bin/python3`, ruff-extras will attempt to find
+          an environment two directories up from the interpreter's path, e.g., `.venv`. At this time, ruff-extras
+          does not invoke the interpreter to determine the location of the environment. This means that ruff-extras
           will not resolve dynamic executables such as a shim.
 
-          py-checked-exceptions will search in the resolved environment's `site-packages` directories for type information and
+          ruff-extras will search in the resolved environment's `site-packages` directories for type information and
           third-party imports.
 
       --typeshed <PATH>
@@ -183,13 +183,13 @@ To emit exception-documentation diagnostics only for FastAPI route handlers, sel
 extension-provided entrypoint:
 
 ```bash
-py-checked-exceptions check --extension fastapi --entrypoint fastapi:route
+ruff-extras check --extension fastapi --entrypoint fastapi:route
 ```
 
 The same setting can be configured in `pyproject.toml`:
 
 ```toml
-[tool.py-checked-exceptions]
+[tool.ruff-extras]
 extensions = ["fastapi"]
 entrypoints = ["fastapi:route"]
 ```

@@ -2,15 +2,15 @@ use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
-use py_checked_exceptions::{
-    AnalysisEvent, AnalysisGap, AnalysisOptions, analyze_project_with_options,
-    resolve_absolute_module_path,
-};
 use rayon::ThreadPoolBuilder;
 use ruff_db::{
     diagnostic::{Diagnostic, DisplayDiagnosticConfig},
     max_parallelism,
     system::{OsSystem, SystemPath, SystemPathBuf},
+};
+use ruff_extras::{
+    AnalysisEvent, AnalysisGap, AnalysisOptions, analyze_project_with_options,
+    resolve_absolute_module_path,
 };
 use std::sync::LazyLock;
 use std::{fmt::Write, process::ExitCode};
@@ -22,7 +22,7 @@ use crate::{
     logging::setup_tracing,
     printer::Printer,
 };
-use py_checked_exceptions::Exception;
+use ruff_extras::Exception;
 
 mod args;
 mod config;
@@ -38,7 +38,7 @@ fn main() -> Result<ExitCode> {
         SystemPathBuf::from_path_buf(cwd)
             .map_err(|path| {
                 anyhow!(
-                    "The current working directory `{}` contains non-Unicode characters. py-checked-exceptions only supports Unicode paths.",
+                    "The current working directory `{}` contains non-Unicode characters. ruff-extras only supports Unicode paths.",
                     path.display()
                 )
             })?
@@ -158,7 +158,7 @@ fn check(check: CheckCommand, cwd: SystemPathBuf) -> Result<ExitCode> {
     });
 
     let terminal_settings = db.project().settings(&db).terminal();
-    let display_config = DisplayDiagnosticConfig::new("py-checked-exceptions")
+    let display_config = DisplayDiagnosticConfig::new("ruff-extras")
         .format(terminal_settings.output_format.into())
         .color(colored::control::SHOULD_COLORIZE.should_colorize());
 
