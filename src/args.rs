@@ -26,6 +26,52 @@ pub struct Cli {
 pub(crate) enum Command {
     /// Check a project for errors documenting errors.
     Check(CheckCommand),
+    /// List the uv workspace packages affected by a diff, including transitive dependents.
+    Affected(AffectedCommand),
+}
+
+#[derive(Debug, Parser)]
+pub(crate) struct AffectedCommand {
+    /// Read the diff from a file instead of stdin (`-` reads from stdin).
+    ///
+    /// Accepts unified diffs, such as the output of `git diff`, and lists of paths, such as the
+    /// output of `git diff --name-only`. Paths are resolved relative to the git repository root.
+    #[arg(long, value_name = "PATH", conflicts_with = "base")]
+    pub(crate) diff: Option<std::path::PathBuf>,
+
+    /// Compute the diff against the merge base of the given git ref and the working tree.
+    #[arg(long, value_name = "REF")]
+    pub(crate) base: Option<String>,
+
+    /// A directory inside the uv workspace [default: the current working directory].
+    #[arg(long, value_name = "PROJECT")]
+    pub(crate) project: Option<std::path::PathBuf>,
+
+    /// How changes propagate between packages.
+    #[arg(long, value_name = "MODE", default_value = "dependencies")]
+    pub(crate) trace: AffectedTrace,
+
+    /// The format to print affected packages in.
+    #[arg(long, value_name = "FORMAT", default_value = "text")]
+    pub(crate) output_format: AffectedOutputFormat,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum AffectedTrace {
+    /// Follow dependencies declared in `pyproject.toml`: any change to a package affects every
+    /// package depending on it.
+    Dependencies,
+    /// Follow imports in Python code: a package is affected when its code reaches a changed
+    /// top-level symbol.
+    Imports,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum AffectedOutputFormat {
+    /// Print affected package names, one per line.
+    Text,
+    /// Print affected packages and the reason they are affected as JSON.
+    Json,
 }
 
 #[derive(Debug, Parser)]
@@ -251,19 +297,25 @@ pub(crate) enum TerminalColor {
 mod tests {
     use clap::Parser;
 
-    use super::{AnalysisExtension, AnalysisGapOutput, Cli, Command, Entrypoint};
+    use super::{
+        AffectedOutputFormat, AnalysisExtension, AnalysisGapOutput, Cli, Command, Entrypoint,
+    };
 
     #[test]
     fn analysis_gap_output_is_opt_in() {
         let cli = Cli::try_parse_from(["ruff-extras", "check"]).unwrap();
-        let Command::Check(check) = cli.command;
+        let Command::Check(check) = cli.command else {
+            panic!("expected check command");
+        };
         assert_eq!(check.analysis_gaps, None);
     }
 
     #[test]
     fn analysis_gap_output_defaults_to_summary() {
         let cli = Cli::try_parse_from(["ruff-extras", "check", "--show-analysis-gaps"]).unwrap();
-        let Command::Check(check) = cli.command;
+        let Command::Check(check) = cli.command else {
+            panic!("expected check command");
+        };
         assert_eq!(check.analysis_gaps, Some(AnalysisGapOutput::Summary));
     }
 
@@ -271,14 +323,18 @@ mod tests {
     fn analysis_gap_output_accepts_full() {
         let cli =
             Cli::try_parse_from(["ruff-extras", "check", "--show-analysis-gaps=full"]).unwrap();
-        let Command::Check(check) = cli.command;
+        let Command::Check(check) = cli.command else {
+            panic!("expected check command");
+        };
         assert_eq!(check.analysis_gaps, Some(AnalysisGapOutput::Full));
     }
 
     #[test]
     fn accepts_fastapi_extension() {
         let cli = Cli::try_parse_from(["ruff-extras", "check", "--extension", "fastapi"]).unwrap();
-        let Command::Check(check) = cli.command;
+        let Command::Check(check) = cli.command else {
+            panic!("expected check command");
+        };
         assert_eq!(check.extensions, vec![AnalysisExtension::Fastapi]);
     }
 
@@ -286,7 +342,35 @@ mod tests {
     fn accepts_fastapi_route_entrypoint() {
         let cli =
             Cli::try_parse_from(["ruff-extras", "check", "--entrypoint", "fastapi:route"]).unwrap();
-        let Command::Check(check) = cli.command;
+        let Command::Check(check) = cli.command else {
+            panic!("expected check command");
+        };
         assert_eq!(check.entrypoints, vec![Entrypoint::FastapiRoute]);
+    }
+
+    #[test]
+    fn affected_reads_base_and_format() {
+        let cli = Cli::try_parse_from([
+            "ruff-extras",
+            "affected",
+            "--base",
+            "origin/main",
+            "--output-format",
+            "json",
+        ])
+        .unwrap();
+        let Command::Affected(affected) = cli.command else {
+            panic!("expected affected command");
+        };
+        assert_eq!(affected.base.as_deref(), Some("origin/main"));
+        assert_eq!(affected.output_format, AffectedOutputFormat::Json);
+    }
+
+    #[test]
+    fn affected_rejects_diff_with_base() {
+        assert!(
+            Cli::try_parse_from(["ruff-extras", "affected", "--diff", "-", "--base", "main"])
+                .is_err()
+        );
     }
 }

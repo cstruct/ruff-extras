@@ -197,6 +197,56 @@ entrypoints = ["fastapi:route"]
 Entrypoints restrict which functions start a check. Calls made by a selected route are still
 followed transitively.
 
+## Affected workspace packages
+
+`ruff-extras affected` lists the packages in a [uv workspace](https://docs.astral.sh/uv/concepts/projects/workspaces/)
+affected by a change. A package is affected when a file inside it changed, or when it depends on
+an affected workspace member, directly or transitively, through `dependencies`,
+`optional-dependencies`, `dependency-groups` or `tool.uv.dev-dependencies`.
+
+```bash
+# Compare the working tree with the merge base of origin/main
+ruff-extras affected --base origin/main
+
+# Or pipe in any diff, or a list of changed paths
+git diff origin/main...HEAD | ruff-extras affected
+git diff --name-only HEAD~1 | ruff-extras affected --output-format json
+```
+
+The workspace is found by walking up from the current directory (or `--project`) to the first
+`pyproject.toml` declaring `[tool.uv.workspace]`. Paths in the diff are resolved relative to the
+git repository root. Each changed file belongs to the member with the deepest directory
+containing it; files outside every member, such as a virtual root's `uv.lock`, are listed under
+`unowned_files` in the JSON output.
+
+### Tracing imports
+
+By default any change to a package affects everything depending on it. With `--trace imports`,
+packages are instead affected only when their code reaches a changed symbol:
+
+```bash
+ruff-extras affected --trace imports --base origin/main
+```
+
+Each changed line is mapped to the top-level statement containing it, which marks the names that
+statement binds (`def`, `class`, assignments, imports) as changed, e.g. `core.math:multiply`.
+Changes to other module-level code mark the module body as changed, which affects everything
+importing that module. Starting from every module of a package, the trace follows:
+
+- `from module import name` to that symbol, including re-exports through `__init__.py`
+- `import module` and `from module import *` to everything in the module
+- references from a top-level definition to other top-level names in the same module
+- the module bodies of parent packages, which run on import
+
+Modules are found under each member's `src/` directory, or the member directory itself, and
+imports are resolved within the workspace only. A file is treated as entirely changed when the
+diff has no line information for it (lists of paths, deleted or renamed-away files), and a
+change to a member's `pyproject.toml` changes all of its modules. The JSON output lists the
+changed symbols under `changed_symbols`.
+
+Imports that cannot be seen statically, such as `importlib.import_module`, entry points or data
+files read at runtime, are not followed.
+
 ## Known Limitations
 
 Use `--show-analysis-gaps` to print a summary of code the analyzer could not fully model, or

@@ -8,16 +8,21 @@ use ruff_db::{
     max_parallelism,
     system::{OsSystem, SystemPath, SystemPathBuf},
 };
+use ruff_extras::affected::{ChangedFile, Workspace, find_repository_root, parse_diff};
 use ruff_extras::{
     AnalysisEvent, AnalysisGap, AnalysisOptions, analyze_project_with_options,
     resolve_absolute_module_path,
 };
+use std::io::{IsTerminal, Read};
 use std::sync::LazyLock;
 use std::{fmt::Write, process::ExitCode};
 use ty_project::{Db, ProjectDatabase, ProjectMetadata, metadata::Options};
 
 use crate::{
-    args::{AnalysisGapOutput, CheckCommand, Cli, Command, TerminalColor},
+    args::{
+        AffectedCommand, AffectedOutputFormat, AffectedTrace, AnalysisGapOutput, CheckCommand, Cli,
+        Command, TerminalColor,
+    },
     config::load_project_config,
     logging::setup_tracing,
     printer::Printer,
@@ -46,7 +51,115 @@ fn main() -> Result<ExitCode> {
 
     match args.command {
         Command::Check(check_cmd) => check(check_cmd, cwd),
+        Command::Affected(affected_cmd) => affected(affected_cmd, cwd.into_std_path_buf()),
     }
+}
+
+fn affected(affected: AffectedCommand, cwd: std::path::PathBuf) -> Result<ExitCode> {
+    let project_path = affected
+        .project
+        .map_or_else(|| cwd.clone(), |project| cwd.join(project));
+    let workspace = Workspace::discover(&project_path)?;
+    let repository_root = find_repository_root(workspace.root());
+
+    let diff = match (&affected.base, &affected.diff) {
+        (Some(base), _) => git_diff(repository_root.as_deref().unwrap_or(workspace.root()), base)?,
+        (None, Some(path)) if path.as_os_str() != "-" => String::from_utf8_lossy(
+            &std::fs::read(path)
+                .with_context(|| format!("Failed to read diff from `{}`", path.display()))?,
+        )
+        .into_owned(),
+        (None, diff) => {
+            let mut stdin = std::io::stdin();
+            if diff.is_none() && stdin.is_terminal() {
+                return Err(anyhow!(
+                    "No diff provided. Pipe a diff to stdin, or pass `--diff` or `--base`."
+                ));
+            }
+            let mut diff = Vec::new();
+            stdin
+                .read_to_end(&mut diff)
+                .context("Failed to read diff from stdin")?;
+            String::from_utf8_lossy(&diff).into_owned()
+        }
+    };
+
+    // Paths in git diffs are relative to the repository root.
+    let base_path = repository_root.as_deref().unwrap_or(&cwd);
+    let changed_files: Vec<_> = parse_diff(&diff)
+        .into_iter()
+        .map(|file| ChangedFile {
+            path: base_path.join(file.path),
+            changes: file.changes,
+        })
+        .collect();
+    let result = match affected.trace {
+        AffectedTrace::Dependencies => {
+            workspace.affected(changed_files.iter().map(|file| &file.path))
+        }
+        AffectedTrace::Imports => workspace.affected_by_imports(&changed_files),
+    };
+
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    match affected.output_format {
+        AffectedOutputFormat::Text => {
+            for package in &result.packages {
+                writeln!(stdout, "{}", package.name)?;
+            }
+        }
+        AffectedOutputFormat::Json => {
+            let packages: Vec<_> = result
+                .packages
+                .iter()
+                .map(|package| {
+                    serde_json::json!({
+                        "name": package.name,
+                        "path": package.path,
+                        "changed": package.changed,
+                        "affected_by": package.affected_by,
+                    })
+                })
+                .collect();
+            let mut output = serde_json::json!({
+                "workspace_root": workspace.root(),
+                "packages": packages,
+                "unowned_files": result.unowned_files,
+            });
+            if affected.trace == AffectedTrace::Imports {
+                output["changed_symbols"] = serde_json::json!(result.changed_symbols);
+            }
+            writeln!(stdout, "{}", serde_json::to_string_pretty(&output)?)?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Diff the merge base of `base` against the working tree.
+fn git_diff(repository_root: &std::path::Path, base: &str) -> Result<String> {
+    let output = std::process::Command::new("git")
+        .args([
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--find-renames",
+            "--unified=0",
+            "--merge-base",
+            base,
+            "--",
+        ])
+        .current_dir(repository_root)
+        .output()
+        .context("Failed to run `git diff`")?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "`git diff --merge-base {base}` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn check(check: CheckCommand, cwd: SystemPathBuf) -> Result<ExitCode> {

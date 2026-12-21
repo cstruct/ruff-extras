@@ -15,6 +15,7 @@ anyhow = "1.0.98"
 itertools = "0.15.0"
 ruff_db = { git = "https://github.com/cstruct/ruff.git", rev = "f8b44c6bc6a427130b851d84acbaf42fb9ec20c6", features = ["os"]}
 ruff_python_ast = { git = "https://github.com/cstruct/ruff.git", rev = "f8b44c6bc6a427130b851d84acbaf42fb9ec20c6" }
+ruff_python_parser = { git = "https://github.com/cstruct/ruff.git", rev = "f8b44c6bc6a427130b851d84acbaf42fb9ec20c6" }
 ruff_text_size = { git = "https://github.com/cstruct/ruff.git", rev = "f8b44c6bc6a427130b851d84acbaf42fb9ec20c6" }
 ruff_source_file = { git = "https://github.com/cstruct/ruff.git", rev = "f8b44c6bc6a427130b851d84acbaf42fb9ec20c6" }
 ruff_memory_usage = { git = "https://github.com/cstruct/ruff.git", rev = "f8b44c6bc6a427130b851d84acbaf42fb9ec20c6" }
@@ -48,3 +49,6 @@ jiff = "0.2.15"
 clearscreen = "4.0.2"
 serde = { version = "1.0.219", features = ["derive"] }
 toml = "1.0.0"
+glob = "0.3.4"
+ignore = "0.4.33"
+serde_json = "1.0.151"

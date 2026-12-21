@@ -1,0 +1,9 @@
+[project]
+name = "cli"
+version = "0.1.0"
+
+[project.optional-dependencies]
+server = ["api"]
+
+[tool.uv.sources]
+api = { workspace = true }
