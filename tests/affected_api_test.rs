@@ -1,0 +1,364 @@
+//! Tests for following API requests made by tests to FastAPI route handlers.
+
+use std::path::PathBuf;
+
+use ruff_extras::affected::{AffectedTests, ChangedFile, FileChanges, Removal, Workspace};
+
+const ITEMS: &str = "src/shopapi/routers/items.py";
+const USERS: &str = "src/shopapi/routers/users.py";
+const MAIN: &str = "src/shopapi/main.py";
+
+/// Tests whose requests cannot be told: `test_any_path` requests a computed URL, and
+/// `test_wrapped` hands its client to a class.
+const ANY_ROUTE: [&str; 2] = [
+    "tests/test_misc.py::test_any_path",
+    "tests/test_misc.py::test_wrapped",
+];
+
+fn fixture_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join(name)
+        .canonicalize()
+        .unwrap()
+}
+
+/// The tests of a fixture project affected by adding or modifying `line` of `path`.
+fn affected_by_line(fixture: &str, path: &str, line: u32) -> (AffectedTests, Vec<String>) {
+    let root = fixture_path(fixture);
+    let workspace = Workspace::discover_project(&root).unwrap();
+    let result = workspace.affected_tests(&[ChangedFile {
+        path: root.join(path),
+        changes: Some(FileChanges {
+            added_lines: vec![line],
+            removals: Vec::new(),
+        }),
+    }]);
+    let node_ids = result
+        .selectors
+        .iter()
+        .map(|selector| selector.node_id(&root))
+        .collect();
+    (result, node_ids)
+}
+
+/// The tests of the `fastapi_project` fixture affected by a change, without those sending
+/// requests that cannot be told, which are affected by every route.
+fn requesting(path: &str, line: u32) -> Vec<String> {
+    let (_, mut node_ids) = affected_by_line("fastapi_project", path, line);
+    for any in ANY_ROUTE {
+        let position = node_ids.iter().position(|id| id == any);
+        node_ids.remove(position.unwrap_or_else(|| panic!("{any} is not affected")));
+    }
+    node_ids
+}
+
+#[test]
+fn requests_select_the_handler_of_the_matching_route() {
+    // The body of `read_item`, serving `GET /items/{item_id}`.
+    let (result, node_ids) = affected_by_line("fastapi_project", ITEMS, 18);
+    assert_eq!(result.changed_symbols, ["shopapi.routers.items:read_item"]);
+    assert_eq!(
+        node_ids,
+        [
+            // `client.get("/items/1")`
+            "tests/test_items.py::test_read_item",
+            // `client.get(f"/items/{item_id}")`
+            "tests/test_items.py::test_missing_item",
+            "tests/test_misc.py::test_any_path",
+            "tests/test_misc.py::test_wrapped",
+        ]
+    );
+    let test = &result.tests[0];
+    assert!(!test.changed);
+    assert_eq!(test.trace, ["shopapi.routers.items:read_item"]);
+}
+
+#[test]
+fn requests_match_the_method_of_the_route() {
+    // `GET /items`, `POST /items` and `DELETE /items/{item_id}`.
+    assert_eq!(
+        requesting(ITEMS, 10),
+        ["tests/test_items.py::test_list_items"]
+    );
+    assert_eq!(
+        requesting(ITEMS, 23),
+        ["tests/test_items.py::test_create_item"]
+    );
+    // Sent with `client.request("DELETE", url)`, where `url` is a local string, by the only
+    // test of `TestDelete`.
+    assert_eq!(requesting(ITEMS, 28), ["tests/test_items.py::TestDelete"]);
+}
+
+#[test]
+fn requests_depend_on_what_the_handler_uses() {
+    // `services.item_names` is only used by `list_items`. `read_item` uses another function
+    // of the `services` module.
+    assert_eq!(
+        requesting("src/shopapi/services.py", 9),
+        ["tests/test_items.py::test_list_items"]
+    );
+}
+
+#[test]
+fn clients_are_followed_into_the_functions_they_are_passed_to() {
+    // `test_create_item` passes its client to `helpers.add_item`, which sends the request.
+    let (result, _) = affected_by_line("fastapi_project", ITEMS, 23);
+    let test = result
+        .tests
+        .iter()
+        .find(|test| test.name == "test_create_item")
+        .unwrap();
+    assert_eq!(
+        test.trace,
+        [
+            "tests.test_items:add_item",
+            "tests.helpers:add_item",
+            "shopapi.routers.items:create_item"
+        ]
+    );
+}
+
+#[test]
+fn requests_of_fixtures_affect_the_tests_using_them() {
+    // The `auth_client` fixture logs in with `client.post("/api/users/login")`.
+    assert_eq!(
+        requesting(USERS, 8),
+        ["tests/test_users.py::test_authorized"]
+    );
+}
+
+#[test]
+fn prefixes_and_urls_are_resolved_through_constants() {
+    // The users router is included with `prefix=API_PREFIX`, and the tests request
+    // `f"{API_PREFIX}/users/7"` and `API_PREFIX + "/users/7/orders"` with an `AsyncClient`.
+    assert_eq!(
+        requesting(USERS, 13),
+        ["tests/test_users.py::test_read_user"]
+    );
+    assert_eq!(
+        requesting(USERS, 18),
+        ["tests/test_users.py::test_read_orders"]
+    );
+}
+
+#[test]
+fn clients_at_the_top_level_of_modules_are_followed() {
+    // `test_misc.py` has `client = TestClient(app)` at its top level, and the `auth_client`
+    // fixture returns the client it requests.
+    assert_eq!(
+        requesting(MAIN, 13),
+        [
+            "tests/test_misc.py::test_health",
+            "tests/test_users.py::test_authorized"
+        ]
+    );
+}
+
+#[test]
+fn middleware_affects_all_tests_sending_requests() {
+    let (_, node_ids) = affected_by_line("fastapi_project", MAIN, 19);
+    assert_eq!(
+        node_ids,
+        [
+            "tests/test_items.py",
+            // Not `test_no_request`, and not `test_other_host`, which sends its request to
+            // another host.
+            "tests/test_misc.py::test_health",
+            "tests/test_misc.py::test_any_path",
+            "tests/test_misc.py::test_wrapped",
+            "tests/test_users.py",
+        ]
+    );
+}
+
+#[test]
+fn including_routers_affects_all_tests_importing_the_application() {
+    let (_, node_ids) = affected_by_line("fastapi_project", MAIN, 7);
+    assert_eq!(
+        node_ids,
+        [
+            "tests/test_items.py",
+            "tests/test_misc.py",
+            "tests/test_users.py"
+        ]
+    );
+}
+
+#[test]
+fn routes_of_application_factories_match_the_end_of_requests() {
+    // The orders router is included with a prefix that is not a constant, in an application
+    // created by a function. `read_order` serves `GET .../api/orders/{order_id}`.
+    let (_, node_ids) = affected_by_line("fastapi_factory", "app/orders.py", 8);
+    assert_eq!(
+        node_ids,
+        [
+            // `client.get("/v1/api/orders/5")`, with a client from a fixture that yields a
+            // subclass of `TestClient`.
+            "tests/test_orders.py::test_read",
+            // `client.get(app.url_path_for("order-detail", order_id=5))`
+            "tests/test_orders.py::test_named",
+            // Passes the client to a function with a parameter annotated as a client.
+            "tests/test_orders.py::test_typed",
+            // Calls a method the subclass adds, which may send any request.
+            "tests/test_orders.py::test_custom_method",
+            // Keeps a client in `self.client`, which is not followed.
+            "tests/test_orders.py::TestUnittest",
+            // Not `test_unknown_route`, which requests `/v1/api/users/5`.
+        ]
+    );
+
+    // `create_order` serves `POST .../api/orders/`, which no request that can be told matches.
+    let (_, node_ids) = affected_by_line("fastapi_factory", "app/orders.py", 13);
+    assert_eq!(
+        node_ids,
+        [
+            "tests/test_orders.py::test_custom_method",
+            "tests/test_orders.py::TestUnittest",
+        ]
+    );
+}
+
+const DEPENDENCIES: &str = "app/deps.py";
+
+/// The tests of the `fastapi_dependencies` fixture affected by changes to a file.
+fn affected_by_changes(
+    path: &str,
+    added_lines: &[u32],
+    removed: Option<(u32, &str)>,
+) -> Vec<String> {
+    let root = fixture_path("fastapi_dependencies");
+    let workspace = Workspace::discover_project(&root).unwrap();
+    let result = workspace.affected_tests(&[ChangedFile {
+        path: root.join(path),
+        changes: Some(FileChanges {
+            added_lines: added_lines.to_vec(),
+            removals: removed
+                .into_iter()
+                .map(|(before_line, text)| Removal {
+                    before_line,
+                    text: text.to_string(),
+                })
+                .collect(),
+        }),
+    }]);
+    result
+        .selectors
+        .iter()
+        .map(|selector| selector.node_id(&root))
+        .collect()
+}
+
+/// All tests of the `fastapi_dependencies` fixture sending requests. `test_no_request` uses
+/// the client without sending one.
+const REQUESTING: [&str; 5] = [
+    "tests/api/test_api.py::test_read",
+    "tests/api/test_api.py::test_list",
+    "tests/api/test_api.py::test_other",
+    "tests/api/test_api.py::test_ping",
+    "tests/api/test_api.py::test_missing",
+];
+
+#[test]
+fn route_dependencies_select_the_tests_requesting_the_route() {
+    let read = ["tests/api/test_api.py::test_read"];
+    // `db=Depends(get_db)`, which a unit test calls as well.
+    assert_eq!(
+        affected_by_changes(DEPENDENCIES, &[5], None),
+        [read[0], "tests/unit/test_pure.py::test_direct"]
+    );
+    // `get_user(token=Depends(get_token))`, which `read_item` depends on.
+    assert_eq!(affected_by_changes(DEPENDENCIES, &[9], None), read);
+    // `@router.get(..., dependencies=[Depends(verify_route)])`
+    assert_eq!(affected_by_changes(DEPENDENCIES, &[17], None), read);
+    // `SettingsDep = Annotated[str, Depends(get_settings)]`
+    assert_eq!(affected_by_changes(DEPENDENCIES, &[33], None), read);
+    // `page: Pagination = Depends()` of `list_items`.
+    assert_eq!(
+        affected_by_changes(DEPENDENCIES, &[38], None),
+        ["tests/api/test_api.py::test_list"]
+    );
+}
+
+#[test]
+fn router_dependencies_select_the_tests_requesting_its_routes() {
+    let items = [
+        "tests/api/test_api.py::test_read",
+        "tests/api/test_api.py::test_list",
+    ];
+    // `APIRouter(prefix="/items", dependencies=[Depends(verify_router)])`
+    assert_eq!(affected_by_changes(DEPENDENCIES, &[21], None), items);
+    // `app.include_router(items.router, dependencies=[Depends(verify_include)])`
+    assert_eq!(affected_by_changes(DEPENDENCIES, &[25], None), items);
+}
+
+#[test]
+fn application_dependencies_select_the_tests_requesting_any_route() {
+    // `FastAPI(dependencies=[Depends(verify_app)])`. `test_missing` requests a path without a
+    // route, for which no dependencies run.
+    assert_eq!(
+        affected_by_changes(DEPENDENCIES, &[29], None),
+        REQUESTING[..4]
+    );
+}
+
+#[test]
+fn routes_added_by_calls_are_followed() {
+    // `router.add_api_route("/ping", ping)`
+    assert_eq!(
+        affected_by_changes("app/other.py", &[12], None),
+        ["tests/api/test_api.py::test_ping"]
+    );
+}
+
+#[test]
+fn added_routes_select_the_tests_requesting_them() {
+    // All lines of `list_items` and its decorator are new.
+    assert_eq!(
+        affected_by_changes("app/items.py", &[18, 19, 20], None),
+        ["tests/api/test_api.py::test_list"]
+    );
+}
+
+#[test]
+fn modified_and_removed_routes_select_all_tests_sending_requests() {
+    // The tests that requested a route at its old path cannot be told from the new one.
+    let modified =
+        affected_by_changes("app/items.py", &[18], Some((18, "@router.get(\"/all\")\n")));
+    assert_eq!(modified, REQUESTING);
+
+    let removed = affected_by_changes(
+        "app/items.py",
+        &[],
+        Some((
+            21,
+            "\n\n@router.delete(\"/{item_id}\")\ndef delete_item(item_id: int):\n    return None\n",
+        )),
+    );
+    assert_eq!(removed, REQUESTING);
+
+    // A router with another prefix, and a router included with another prefix.
+    let router = affected_by_changes(
+        "app/items.py",
+        &[8],
+        Some((8, "router = APIRouter(prefix=\"/things\")\n")),
+    );
+    assert_eq!(router, REQUESTING);
+    let included = affected_by_changes(
+        "app/main.py",
+        &[8],
+        Some((8, "app.include_router(other.router, prefix=\"/v1\")\n")),
+    );
+    // Including a router is code at the top level of the module, which every test importing
+    // the application depends on.
+    assert_eq!(included, ["tests/api/test_api.py"]);
+}
+
+#[test]
+fn changes_to_handlers_do_not_select_other_requests() {
+    // The body of `list_items`, modified.
+    assert_eq!(
+        affected_by_changes("app/items.py", &[20], Some((20, "    return None\n"))),
+        ["tests/api/test_api.py::test_list"]
+    );
+}

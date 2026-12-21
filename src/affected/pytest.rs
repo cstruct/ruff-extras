@@ -20,7 +20,7 @@ use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, Stmt, StmtClassDef, StmtFunctionDef};
 
 use super::imports::{Graph, ModuleId, NodeId, NodeKey};
-use super::{ChangedFile, Workspace};
+use super::{ChangedFile, Workspace, fastapi};
 
 /// A test affected by a change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +236,11 @@ fn fixture_autouse(function: &StmtFunctionDef) -> Option<bool> {
     })
 }
 
+/// Whether `function` is a fixture.
+pub(super) fn is_fixture(function: &StmtFunctionDef) -> bool {
+    fixture_autouse(function).is_some()
+}
+
 /// The fixture defined by `function`, if any.
 fn fixture(function: &StmtFunctionDef) -> Option<Fixture> {
     let autouse = fixture_autouse(function)?;
@@ -441,7 +446,7 @@ impl FixtureResolver<'_, '_> {
 }
 
 /// The test's module followed by the `conftest.py` files pytest loads for it, nearest first.
-fn conftest_chain(graph: &Graph, module: ModuleId) -> Vec<ModuleId> {
+pub(super) fn conftest_chain(graph: &Graph, module: ModuleId) -> Vec<ModuleId> {
     let mut chain = vec![module];
     let root = graph.workspace.root();
     let directories = graph.modules[module]
@@ -460,6 +465,43 @@ fn conftest_chain(graph: &Graph, module: ModuleId) -> Vec<ModuleId> {
         }
     }
     chain
+}
+
+/// Where the fixture `name` is defined, as modules and the names of the fixture functions.
+/// `chain` are the modules searched, nearest first, starting from index `from`. Fixtures
+/// imported into those modules are followed to their definitions, and fixtures of the plugins
+/// they load are used when nothing else is found.
+pub(super) fn fixture_definitions(
+    graph: &Graph,
+    chain: &[ModuleId],
+    name: &str,
+    from: usize,
+) -> Vec<(ModuleId, String)> {
+    let fixtures_of = |module: ModuleId| -> Vec<(ModuleId, String)> {
+        graph
+            .definitions(module, name, &[])
+            .into_iter()
+            .filter(|(module, name)| graph.modules[*module].pytest.fixtures.contains_key(name))
+            .collect()
+    };
+    for &module in chain.iter().skip(from) {
+        let fixtures = fixtures_of(module);
+        if !fixtures.is_empty() {
+            return fixtures;
+        }
+    }
+    chain
+        .iter()
+        .flat_map(|&module| {
+            let member = graph.modules[module].member;
+            graph.modules[module]
+                .pytest
+                .plugins
+                .iter()
+                .flat_map(move |plugin| graph.candidates(plugin, member))
+        })
+        .flat_map(fixtures_of)
+        .collect()
 }
 
 /// Names pytest looks up in test modules and `conftest.py` files without them being referenced.
@@ -622,6 +664,7 @@ impl Workspace {
     pub fn affected_tests(&self, changed_files: &[ChangedFile]) -> AffectedTests {
         let mut graph = Graph::new(self, changed_files);
         let tests = add_tests(&mut graph);
+        fastapi::add_api_edges(&mut graph);
 
         let mut seeds = Vec::new();
         for file in changed_files {
@@ -637,6 +680,9 @@ impl Workspace {
                 }
                 _ => graph.changed_nodes(file, &mut seeds),
             }
+        }
+        if fastapi::route_table_changed(&graph, changed_files) {
+            seeds.push(graph.node(NodeKey::RouteTable));
         }
         let taint = graph.taint(&seeds);
         let changed: HashSet<NodeId> = seeds.iter().copied().collect();
@@ -676,7 +722,21 @@ impl Workspace {
         affected.sort_by(|a, b| a.file.cmp(&b.file));
 
         let mut selectors = Vec::new();
-        for (file, items) in files {
+        for (file, mut items) in files {
+            // A class is affected as a whole when all of its tests are.
+            for index in 0..items.len() {
+                let (class, is_affected) = items[index];
+                if is_affected || class.class_with_tests.is_none() {
+                    continue;
+                }
+                let prefix = format!("{}::", class.name);
+                let mut tests = items[index + 1..].iter().filter(|(item, _)| {
+                    item.class_with_tests.is_none() && item.name.starts_with(&prefix)
+                });
+                let mut tests = tests.by_ref().peekable();
+                items[index].1 =
+                    tests.peek().is_some() && tests.all(|(_, is_affected)| *is_affected);
+            }
             if items.iter().all(|(_, is_affected)| *is_affected) {
                 selectors.push(TestSelector {
                     file: file.to_path_buf(),

@@ -234,7 +234,9 @@ Changes to other module-level code mark the module body as changed, which affect
 importing that module. Starting from every module of a package, the trace follows:
 
 - `from module import name` to that symbol, including re-exports through `__init__.py`
-- `import module` and `from module import *` to everything in the module
+- `import module` to the names of the module that are used, as in `module.name`, or to
+  everything in the module when it is used in another way, like being passed to a function
+- `from module import *` to everything in the module
 - references from a top-level definition to other top-level names in the same module
 - imports inside functions and classes, which belong to the definition containing them
 - the module bodies of parent packages, which run on import
@@ -271,8 +273,8 @@ ruff-extras affected-tests v1.0.0..v1.1.0
 git diff --cached | ruff-extras affected-tests --diff -
 ```
 
-The output is one pytest node ID per line, relative to the current directory. A file is printed
-instead of its tests when all of them are affected, and a class when the class as a whole is:
+The output is one pytest node ID per line, relative to the current directory. A file or class is
+printed instead of its tests when all of them are affected:
 
 ```
 packages/billing/tests/test_invoice.py::InvoiceTests::test_total
@@ -334,6 +336,71 @@ a plugin, selects every test importing that module, even indirectly. So does a f
 without line information, such as an untracked or renamed file, and a change to a package's
 `pyproject.toml` selects every test importing that package.
 
+### API requests
+
+Nothing references a [FastAPI](https://fastapi.tiangolo.com/) route handler by name: a test
+reaches it by sending a request. Tests therefore also depend on the handlers of the routes
+they request:
+
+```python
+@router.get("/items/{item_id}")       # changing read_item selects test_read_item,
+def read_item(item_id: int): ...      # and no test requesting another route
+
+
+def test_read_item(client):
+    assert client.get("/items/1").status_code == 200
+```
+
+- **Routes** are functions decorated with `@router.get(...)`, `post`, `put`, `patch`, `delete`,
+  `head`, `options`, `trace`, `api_route` or `websocket`, or passed to `add_api_route` and
+  alike. Their paths are put together from the `prefix` of the `APIRouter` and of the
+  `include_router` and `mount` calls leading from the `FastAPI` application to it.
+- **Clients** are instances of `Client` and `AsyncClient` of `httpx` (or `httpx2`), of the
+  `TestClient` of Starlette and FastAPI, and of their subclasses in the workspace. A name holds a client when
+  it is assigned one (also by `with ... as`), is a parameter filled in by a fixture that
+  returns or yields one, has a client class in its annotation, or is passed one by a caller.
+  Fixtures and functions returning a client they were given, or having a client class in
+  their return annotation, provide a client too.
+- **Requests** are calls of `get`, `post`, `put`, `patch`, `delete`, `head`, `options`,
+  `request`, `stream` and `websocket_connect` on such a name. A request depends on the handlers
+  of the routes its method and URL match. URLs can be string literals, f-strings,
+  concatenations, `str.format` calls and `url_path_for("name")`, and may use string constants
+  and local variables; values that are not known match any path segment. Absolute URLs to
+  other hosts than the test server are skipped.
+
+When part of a path is not known, the rest still has to match: a route included with
+`prefix=settings.API_PREFIX` matches requests ending in its path, and a request for
+`f"{base}/items/1"` matches routes ending in `/items/{item_id}`. The same applies to clients
+created with a `base_url` that has a path.
+
+A test depends on the handlers of *all* routes when its requests cannot be told: the URL is
+computed in a way that is not followed, or the client is handed to code that is not followed,
+such as a class, an attribute like `self.client`, a container, or a method that a client
+subclass adds. Middleware, exception handlers and event handlers (`@app.middleware`,
+`@app.exception_handler`, `@app.on_event`) are dependencies of every test sending requests.
+
+Dependencies declared with `Depends` are followed from the routes they apply to, so changing
+one selects the tests requesting those routes:
+
+| Declared on | Selects the tests requesting |
+| --- | --- |
+| a parameter of the handler, or `dependencies=[...]` of its decorator | that route |
+| `APIRouter(dependencies=[...])` | the routes of the router, and of routers included into it |
+| `include_router(router, dependencies=[...])` | the routes of the included router |
+| `FastAPI(dependencies=[...])` | any route of the application |
+
+This holds for routers and applications assigned to a name at the top level of a module. The
+code including a router does not depend on the router or its routes either; only changing the
+`include_router` call itself selects every test importing that code.
+
+A request is matched to the routes as they are after the change. When a route decorator, a
+router, or a call including a router is modified or removed, the tests that requested the
+route at its old path cannot be told, so all tests sending requests are selected. Adding a
+route only selects the tests requesting it.
+
+Requests match the routes of every application in the workspace, as it is not followed which
+application a client sends its requests to.
+
 The lines of a diff are looked up in the files on disk. When a range does not end at the commit
 that is checked out, or there are uncommitted changes, the files that differ from the end of the
 range are treated as changed entirely, which selects more tests than necessary.
@@ -344,6 +411,8 @@ Not everything a test depends on is visible in its code. These are not followed:
 - names in strings, such as `mock.patch("package.module.name")`, and dynamic imports
 - fixtures from installed plugins, and custom `python_files`, `python_classes` and
   `python_functions` settings
+- requests sent by clients that are not created in the workspace, such as one provided by a
+  fixture of an installed plugin, unless the parameter holding it is annotated as a client
 
 ## Known Limitations
 

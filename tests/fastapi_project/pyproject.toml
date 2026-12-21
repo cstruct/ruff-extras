@@ -1,0 +1,4 @@
+[project]
+name = "shopapi"
+version = "0.1.0"
+dependencies = ["fastapi", "httpx"]

@@ -101,8 +101,8 @@ fn follows_imports_inside_functions_and_classes() {
         [
             "packages/shop/tests/test_cart.py::test_empty",
             "packages/shop/tests/test_cart.py::test_total",
-            "packages/shop/tests/test_cart.py::TestDiscount::test_half",
-            "packages/shop/tests/test_cart.py::TestDiscount::test_none",
+            // Both tests of the class.
+            "packages/shop/tests/test_cart.py::TestDiscount",
             "packages/shop/tests/test_pricing.py::test_discount",
             "tests/test_smoke.py",
         ]

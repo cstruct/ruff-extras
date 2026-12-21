@@ -19,6 +19,7 @@ use ruff_python_parser::parse_unchecked_source;
 use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
+use super::fastapi::{self, ApiInfo};
 use super::pytest::{self, PytestInfo};
 use super::{AffectedPackage, AffectedPackages, ChangedFile, FileChanges, Workspace};
 
@@ -40,6 +41,17 @@ pub(super) enum NodeKey {
     /// What every test in a module depends on without referencing it: importing the module
     /// and its `conftest.py` files, their hooks and autouse fixtures.
     TestSetup(ModuleId),
+    /// The handlers of all API routes, for requests that cannot be matched to a route.
+    AllRoutes,
+    /// What any API request may run besides the handler of its route, such as middleware.
+    ApiHooks,
+    /// The `dependencies` of a router, which are followed from the routes beneath it.
+    RouterDependencies(ModuleId, String),
+    /// The `dependencies` of a call including a router, by the index of the call in its
+    /// module, which are followed from the routes of the router.
+    IncludeDependencies(ModuleId, usize),
+    /// Which route serves a request. This changes when routes are modified or removed.
+    RouteTable,
 }
 
 /// Something a top-level statement depends on.
@@ -47,9 +59,17 @@ pub(super) enum NodeKey {
 enum Dependency {
     /// A name referenced by the statement, resolved within its module.
     Name(String),
-    /// `import module`
+    /// A name referenced through attributes, e.g. `name.a.b`. When the name is a module, this
+    /// only depends on the attribute of the module instead of everything in it.
+    Attribute(String, Vec<String>),
+    /// `import module` at the top level of a module. What is used of the module depends on how
+    /// the name it binds is referenced.
+    Import(String),
+    /// `from module import name` at the top level of a module.
+    ImportFrom(String, String),
+    /// `import module` inside a function or class, where the name it binds is not tracked.
     Module(String),
-    /// `from module import name`
+    /// `from module import name` inside a function or class.
     Symbol(String, String),
     /// `from module import *`
     Star(String),
@@ -67,6 +87,8 @@ struct Unit {
     body_dependencies: Vec<Dependency>,
     /// The modules imported by the statement when it is an import.
     imports: Vec<String>,
+    /// For `import` statements: the names bound and the module each denotes.
+    module_names: Vec<(String, String)>,
 }
 
 impl Unit {
@@ -89,6 +111,8 @@ pub(super) struct Module {
     units: Vec<Unit>,
     /// The tests and fixtures defined by the module.
     pub(super) pytest: PytestInfo,
+    /// The API routes and requests of the module.
+    pub(super) api: ApiInfo,
 }
 
 /// Collects the names loaded by an AST node, and the imports nested inside it.
@@ -96,7 +120,30 @@ struct NameCollector<'a> {
     module: &'a str,
     is_package: bool,
     names: BTreeSet<String>,
+    /// Names referenced through attributes, with the attributes.
+    attributes: BTreeSet<(String, Vec<String>)>,
     imports: Vec<Dependency>,
+    /// Expressions whose names are not dependencies of the code they are in.
+    excluded: Vec<TextRange>,
+}
+
+/// Split `name.a.b` into the name and its attributes.
+pub(super) fn attribute_path(expr: &Expr) -> Option<(String, Vec<String>)> {
+    let mut path = Vec::new();
+    let mut expr = expr;
+    loop {
+        match expr {
+            Expr::Attribute(attribute) => {
+                path.push(attribute.attr.id.to_string());
+                expr = &attribute.value;
+            }
+            Expr::Name(name) => {
+                path.reverse();
+                return Some((name.id.to_string(), path));
+            }
+            _ => return None,
+        }
+    }
 }
 
 impl<'ast> Visitor<'ast> for NameCollector<'_> {
@@ -133,10 +180,32 @@ impl<'ast> Visitor<'ast> for NameCollector<'_> {
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
-        if let Expr::Name(name) = expr
-            && name.ctx == ExprContext::Load
-        {
-            self.names.insert(name.id.to_string());
+        if self.excluded.contains(&expr.range()) {
+            return;
+        }
+        match expr {
+            // The routes of a router depend on the router and on the dependencies it is
+            // included with, instead of the code including it. Likewise, requests depend on
+            // the handler of a route instead of the code registering it.
+            Expr::Call(call) => {
+                if let Some(include) = fastapi::include_arguments(call) {
+                    self.excluded.push(include.child.range());
+                    self.excluded
+                        .extend(include.dependencies.map(Ranged::range));
+                }
+                self.excluded
+                    .extend(fastapi::added_route_endpoint(call).map(Ranged::range));
+            }
+            Expr::Name(name) if name.ctx == ExprContext::Load => {
+                self.names.insert(name.id.to_string());
+            }
+            Expr::Attribute(_) => {
+                if let Some(attribute) = attribute_path(expr) {
+                    self.attributes.insert(attribute);
+                    return;
+                }
+            }
+            _ => {}
         }
         visitor::walk_expr(self, expr);
     }
@@ -147,6 +216,11 @@ impl NameCollector<'_> {
         self.names
             .into_iter()
             .map(Dependency::Name)
+            .chain(
+                self.attributes
+                    .into_iter()
+                    .map(|(name, path)| Dependency::Attribute(name, path)),
+            )
             .chain(self.imports)
             .collect()
     }
@@ -225,7 +299,9 @@ impl<'a> UnitExtractor<'a> {
             module: self.module,
             is_package: self.is_package,
             names: BTreeSet::new(),
+            attributes: BTreeSet::new(),
             imports: Vec::new(),
+            excluded: Vec::new(),
         }
     }
 
@@ -266,6 +342,7 @@ impl<'a> UnitExtractor<'a> {
             bindings,
             body_dependencies,
             imports: Vec::new(),
+            module_names: Vec::new(),
         });
     }
 
@@ -281,7 +358,21 @@ impl<'a> UnitExtractor<'a> {
         for target in targets {
             target_names(target, &mut names);
         }
-        let dependencies = self.stmt_dependencies(stmt);
+        // The dependencies of a router apply to the routes beneath it, and are followed from
+        // those instead of from the router.
+        let router = match (stmt, targets) {
+            (Stmt::Assign(assign), [Expr::Name(_)]) => Some(&*assign.value),
+            (Stmt::AnnAssign(assign), [Expr::Name(_)]) => assign.value.as_deref(),
+            _ => None,
+        };
+        let mut collector = self.collector();
+        if let Some(Expr::Call(call)) = router {
+            collector
+                .excluded
+                .extend(fastapi::router_dependencies(call).map(Ranged::range));
+        }
+        collector.visit_stmt(stmt);
+        let dependencies = collector.into_dependencies();
         if names.is_empty() {
             self.push(stmt.range(), Vec::new(), dependencies);
         } else {
@@ -371,22 +462,29 @@ impl<'a> UnitExtractor<'a> {
             }
             Stmt::Import(import) => {
                 let mut imports = Vec::new();
+                let mut module_names = Vec::new();
                 let bindings = import
                     .names
                     .iter()
                     .map(|alias| {
                         let module = alias.name.id.to_string();
-                        let name = match &alias.asname {
-                            Some(asname) => asname.id.to_string(),
-                            None => module.split('.').next().unwrap_or(&module).to_string(),
+                        // `import a.b` binds `a` to the package `a`.
+                        let package = module.split('.').next().unwrap_or(&module).to_string();
+                        let (name, denoted) = match &alias.asname {
+                            Some(asname) => (asname.id.to_string(), module.clone()),
+                            None => (package.clone(), package),
                         };
                         imports.push(module.clone());
-                        (name, vec![Dependency::Module(module)])
+                        module_names.push((name.clone(), denoted));
+                        (name, vec![Dependency::Import(module)])
                     })
                     .collect();
                 let first = self.units.len();
                 self.push(stmt.range(), bindings, Vec::new());
                 self.set_imports(first, &imports);
+                if let Some(unit) = self.units.last_mut() {
+                    unit.module_names = module_names;
+                }
             }
             Stmt::ImportFrom(import) => {
                 let Some(module) = resolve_from_module(
@@ -411,7 +509,7 @@ impl<'a> UnitExtractor<'a> {
                             .asname
                             .as_ref()
                             .map_or_else(|| name.clone(), |asname| asname.id.to_string());
-                        bindings.push((bound, vec![Dependency::Symbol(module.clone(), name)]));
+                        bindings.push((bound, vec![Dependency::ImportFrom(module.clone(), name)]));
                     }
                 }
                 let first = self.units.len();
@@ -573,8 +671,14 @@ pub(super) struct Graph<'a> {
     pub(super) modules_by_path: HashMap<PathBuf, ModuleId>,
     /// Names bound at the top level of each module.
     pub(super) bound: Vec<HashSet<String>>,
+    /// Names bound at the top level of each module by something other than an import.
+    defined: Vec<HashSet<String>>,
     /// Modules star-imported by each module.
     pub(super) stars: Vec<Vec<String>>,
+    /// Per module, the names bound by `import` statements and the modules they denote.
+    plain_imports: Vec<HashMap<String, Vec<String>>>,
+    /// Per module, the names bound by `from module import name` statements.
+    from_imports: Vec<HashMap<String, Vec<(String, String)>>>,
     ids: HashMap<NodeKey, NodeId>,
     keys: Vec<NodeKey>,
     /// `dependencies[node]` lists the nodes `node` depends on.
@@ -596,7 +700,10 @@ impl<'a> Graph<'a> {
             modules_by_name: HashMap::new(),
             modules_by_path: HashMap::new(),
             bound: Vec::new(),
+            defined: Vec::new(),
             stars: Vec::new(),
+            plain_imports: Vec::new(),
+            from_imports: Vec::new(),
             ids: HashMap::new(),
             keys: Vec::new(),
             dependencies: Vec::new(),
@@ -637,13 +744,14 @@ impl<'a> Graph<'a> {
             return;
         };
         let is_test_file = pytest::is_test_file(path);
-        let (units, pytest) = std::fs::read_to_string(path)
+        let (units, pytest, api) = std::fs::read_to_string(path)
             .map(|source| {
                 let parsed = parse_unchecked_source(&source, PySourceType::from(path));
                 let body = &parsed.syntax().body;
                 (
                     UnitExtractor::extract(&name, is_package, is_test_file, &source, body),
                     PytestInfo::collect(body, is_test_file),
+                    ApiInfo::collect(body, is_test_file, &source),
                 )
             })
             .unwrap_or_default();
@@ -664,6 +772,35 @@ impl<'a> Graph<'a> {
                 })
                 .collect(),
         );
+        let mut plain_imports: HashMap<String, Vec<String>> = HashMap::new();
+        let mut from_imports: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        self.defined.push(
+            units
+                .iter()
+                .filter(|unit| unit.imports.is_empty())
+                .flat_map(|unit| unit.bindings.iter().map(|(name, _)| name.clone()))
+                .collect(),
+        );
+        for unit in &units {
+            for (bound, denoted) in &unit.module_names {
+                plain_imports
+                    .entry(bound.clone())
+                    .or_default()
+                    .push(denoted.clone());
+            }
+            for (bound, dependencies) in &unit.bindings {
+                for dependency in dependencies {
+                    if let Dependency::ImportFrom(module, name) = dependency {
+                        from_imports
+                            .entry(bound.clone())
+                            .or_default()
+                            .push((module.clone(), name.clone()));
+                    }
+                }
+            }
+        }
+        self.plain_imports.push(plain_imports);
+        self.from_imports.push(from_imports);
         let alias =
             module_alias(&self.workspace.members[member].path, path).filter(|alias| *alias != name);
         for name in std::iter::once(name.clone()).chain(alias) {
@@ -677,6 +814,7 @@ impl<'a> Graph<'a> {
             is_package,
             units,
             pytest,
+            api,
         });
     }
 
@@ -732,6 +870,11 @@ impl<'a> Graph<'a> {
             let mut bound: Vec<_> = self.bound[module].iter().cloned().collect();
             bound.sort_unstable();
             for name in bound {
+                // Everything in a module includes everything in the modules it holds.
+                for target in self.denoted_modules(module, &name) {
+                    let to = self.node(NodeKey::Whole(target));
+                    self.edge(whole, to);
+                }
                 let symbol = self.node(NodeKey::Symbol(module, name));
                 self.edge(whole, symbol);
             }
@@ -754,18 +897,12 @@ impl<'a> Graph<'a> {
         let member = self.modules[module].member;
         for dependency in dependencies {
             match dependency {
-                Dependency::Name(name) => {
-                    if self.bound[module].contains(name) {
-                        let to = self.node(NodeKey::Symbol(module, name.clone()));
+                Dependency::Name(name) => self.add_reference(module, from, name, &[]),
+                Dependency::Attribute(name, path) => self.add_reference(module, from, name, path),
+                Dependency::Import(name) => {
+                    for target in self.candidates(name, member) {
+                        let to = self.node(NodeKey::Body(target));
                         self.edge(from, to);
-                    } else {
-                        // Names not bound in the module may come from a star import.
-                        for star in self.stars[module].clone() {
-                            for target in self.candidates(&star, member) {
-                                let to = self.node(NodeKey::Whole(target));
-                                self.edge(from, to);
-                            }
-                        }
                     }
                 }
                 Dependency::Module(name) | Dependency::Star(name) => {
@@ -774,7 +911,8 @@ impl<'a> Graph<'a> {
                         self.edge(from, to);
                     }
                 }
-                Dependency::Symbol(module_name, name) => {
+                Dependency::ImportFrom(module_name, name)
+                | Dependency::Symbol(module_name, name) => {
                     let submodules = self.candidates(&format!("{module_name}.{name}"), member);
                     for target in self.candidates(module_name, member) {
                         let to = self.node(NodeKey::Body(target));
@@ -784,10 +922,227 @@ impl<'a> Graph<'a> {
                             self.edge(from, to);
                         }
                     }
+                    // A submodule bound at the top level is used through references to the
+                    // name it is bound to. Inside functions those names are not tracked.
+                    let is_tracked = matches!(dependency, Dependency::ImportFrom(..));
                     for submodule in submodules {
-                        let to = self.node(NodeKey::Whole(submodule));
+                        let to = self.node(if is_tracked {
+                            NodeKey::Body(submodule)
+                        } else {
+                            NodeKey::Whole(submodule)
+                        });
                         self.edge(from, to);
                     }
+                }
+            }
+        }
+    }
+
+    /// Add what `from` depends on by referencing `name.path` in `module`.
+    pub(super) fn add_reference(
+        &mut self,
+        module: ModuleId,
+        from: NodeId,
+        name: &str,
+        path: &[String],
+    ) {
+        let member = self.modules[module].member;
+        if self.bound[module].contains(name) {
+            let to = self.node(NodeKey::Symbol(module, name.to_string()));
+            self.edge(from, to);
+        } else {
+            // Names not bound in the module may come from a star import.
+            for star in self.stars[module].clone() {
+                for target in self.candidates(&star, member) {
+                    let to = self.node(NodeKey::Whole(target));
+                    self.edge(from, to);
+                }
+            }
+        }
+        for target in self.denoted_modules(module, name) {
+            self.add_module_access(from, target, path);
+        }
+    }
+
+    /// Add what `from` depends on by accessing the attributes `path` of `module`: the symbol
+    /// of the module the path leads to, or everything in the module when it is used as a whole.
+    fn add_module_access(&mut self, from: NodeId, module: ModuleId, path: &[String]) {
+        let Some((segment, rest)) = path.split_first() else {
+            let to = self.node(NodeKey::Whole(module));
+            self.edge(from, to);
+            return;
+        };
+        let body = self.node(NodeKey::Body(module));
+        self.edge(from, body);
+        let submodules = self.submodules(module, segment);
+        if submodules.is_empty() || self.bound[module].contains(segment) {
+            let to = self.symbol(module, segment);
+            self.edge(from, to);
+        }
+        for submodule in submodules {
+            self.add_module_access(from, submodule, rest);
+        }
+    }
+
+    /// The modules attribute `name` of `module` may be: a submodule, or a module it imports.
+    fn submodules(&self, module: ModuleId, name: &str) -> Vec<ModuleId> {
+        let member = self.modules[module].member;
+        let mut modules = self.candidates(&format!("{}.{name}", self.modules[module].name), member);
+        modules.extend(self.denoted_modules(module, name));
+        modules.sort_unstable();
+        modules.dedup();
+        modules
+    }
+
+    /// The modules `name` denotes in `module`, when it is bound by importing a module.
+    pub(super) fn denoted_modules(&self, module: ModuleId, name: &str) -> Vec<ModuleId> {
+        let mut found = Vec::new();
+        self.collect_denoted(module, name, &mut HashSet::new(), &mut found);
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    fn collect_denoted(
+        &self,
+        module: ModuleId,
+        name: &str,
+        seen: &mut HashSet<(ModuleId, String)>,
+        found: &mut Vec<ModuleId>,
+    ) {
+        if !seen.insert((module, name.to_string())) {
+            return;
+        }
+        let member = self.modules[module].member;
+        for denoted in self.plain_imports[module].get(name).into_iter().flatten() {
+            found.extend(self.candidates(denoted, member));
+        }
+        for (from, imported) in self.from_imports[module].get(name).into_iter().flatten() {
+            let submodules = self.candidates(&format!("{from}.{imported}"), member);
+            if submodules.is_empty() {
+                // The name may be a module re-exported by the module it is imported from.
+                for target in self.candidates(from, member) {
+                    self.collect_denoted(target, imported, seen, found);
+                }
+            } else {
+                found.extend(submodules);
+            }
+        }
+        if !self.bound[module].contains(name) {
+            for star in &self.stars[module] {
+                for target in self.candidates(star, member) {
+                    self.collect_denoted(target, name, seen, found);
+                }
+            }
+        }
+    }
+
+    /// Where `name.path` of `module` may be defined, as modules and the names they bind,
+    /// following imports and re-exports within the workspace.
+    pub(super) fn definitions(
+        &self,
+        module: ModuleId,
+        name: &str,
+        path: &[String],
+    ) -> Vec<(ModuleId, String)> {
+        let mut found = Vec::new();
+        match path.split_last() {
+            None => self.collect_definitions(module, name, &mut HashSet::new(), &mut found),
+            Some((last, modules)) => {
+                let mut current = self.denoted_modules(module, name);
+                for segment in modules {
+                    let mut next: Vec<_> = current
+                        .iter()
+                        .flat_map(|&module| self.submodules(module, segment))
+                        .collect();
+                    next.sort_unstable();
+                    next.dedup();
+                    current = next;
+                }
+                for module in current {
+                    self.collect_definitions(module, last, &mut HashSet::new(), &mut found);
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    fn collect_definitions(
+        &self,
+        module: ModuleId,
+        name: &str,
+        seen: &mut HashSet<(ModuleId, String)>,
+        found: &mut Vec<(ModuleId, String)>,
+    ) {
+        if !seen.insert((module, name.to_string())) {
+            return;
+        }
+        let member = self.modules[module].member;
+        if self.defined[module].contains(name) {
+            found.push((module, name.to_string()));
+        } else if !self.bound[module].contains(name) {
+            for star in &self.stars[module] {
+                for target in self.candidates(star, member) {
+                    self.collect_definitions(target, name, seen, found);
+                }
+            }
+        }
+        for (from, imported) in self.from_imports[module].get(name).into_iter().flatten() {
+            for target in self.candidates(from, member) {
+                self.collect_definitions(target, imported, seen, found);
+            }
+        }
+    }
+
+    /// The dotted names `name.path` of `module` may have outside of the workspace, such as
+    /// `httpx.Client`, following imports and re-exports.
+    pub(super) fn qualified_names(
+        &self,
+        module: ModuleId,
+        name: &str,
+        path: &[String],
+    ) -> Vec<String> {
+        let mut found = Vec::new();
+        self.collect_qualified(module, name, &mut HashSet::new(), &mut found);
+        for qualified in &mut found {
+            for segment in path {
+                qualified.push('.');
+                qualified.push_str(segment);
+            }
+        }
+        found
+    }
+
+    fn collect_qualified(
+        &self,
+        module: ModuleId,
+        name: &str,
+        seen: &mut HashSet<(ModuleId, String)>,
+        found: &mut Vec<String>,
+    ) {
+        if !seen.insert((module, name.to_string())) {
+            return;
+        }
+        let member = self.modules[module].member;
+        found.extend(
+            self.plain_imports[module]
+                .get(name)
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+        for (from, imported) in self.from_imports[module].get(name).into_iter().flatten() {
+            found.push(format!("{from}.{imported}"));
+            for target in self.candidates(from, member) {
+                self.collect_qualified(target, imported, seen, found);
+            }
+        }
+        if !self.bound[module].contains(name) {
+            for star in &self.stars[module] {
+                for target in self.candidates(star, member) {
+                    self.collect_qualified(target, name, seen, found);
                 }
             }
         }
@@ -940,13 +1295,16 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn member_of(&self, node: NodeId) -> usize {
+    fn member_of(&self, node: NodeId) -> Option<usize> {
         match &self.keys[node] {
             NodeKey::Symbol(module, _)
             | NodeKey::Body(module)
             | NodeKey::Whole(module)
             | NodeKey::Import(module)
-            | NodeKey::TestSetup(module) => self.modules[*module].member,
+            | NodeKey::TestSetup(module)
+            | NodeKey::RouterDependencies(module, _)
+            | NodeKey::IncludeDependencies(module, _) => Some(self.modules[*module].member),
+            NodeKey::AllRoutes | NodeKey::ApiHooks | NodeKey::RouteTable => None,
         }
     }
 
@@ -954,7 +1312,14 @@ impl<'a> Graph<'a> {
         match &self.keys[node] {
             NodeKey::Symbol(module, name) => Some(format!("{}:{name}", self.modules[*module].name)),
             NodeKey::Body(module) => Some(self.modules[*module].name.clone()),
-            NodeKey::Whole(_) | NodeKey::Import(_) | NodeKey::TestSetup(_) => None,
+            NodeKey::Whole(_)
+            | NodeKey::Import(_)
+            | NodeKey::TestSetup(_)
+            | NodeKey::AllRoutes
+            | NodeKey::ApiHooks
+            | NodeKey::RouterDependencies(..)
+            | NodeKey::IncludeDependencies(..)
+            | NodeKey::RouteTable => None,
         }
     }
 
@@ -1016,13 +1381,17 @@ impl Workspace {
         let mut affected = changed_members.clone();
         let mut affected_by = vec![BTreeSet::new(); self.members.len()];
         for (node, dependencies) in graph.dependencies.iter().enumerate() {
-            let member = graph.member_of(node);
+            let Some(member) = graph.member_of(node) else {
+                continue;
+            };
             if tainted[node] {
                 affected[member] = true;
             }
             for &dependency in dependencies {
-                let dependency_member = graph.member_of(dependency);
-                if tainted[dependency] && dependency_member != member {
+                if tainted[dependency]
+                    && let Some(dependency_member) = graph.member_of(dependency)
+                    && dependency_member != member
+                {
                     affected_by[member].insert(self.members[dependency_member].name.clone());
                 }
             }
