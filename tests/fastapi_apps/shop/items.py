@@ -11,3 +11,13 @@ def read_item(item_id: int):
 @router.patch("/{item_id}")
 def patch_item(item_id: int):
     return {"id": item_id, "patched": True}
+
+
+@router.delete("/{item_id}")
+def delete_item(item_id: int):
+    return {"id": item_id, "deleted": True}
+
+
+@router.put("/{item_id}")
+def put_item(item_id: int):
+    return {"id": item_id, "replaced": True}

@@ -19,3 +19,8 @@ async def base_client():
 @pytest.fixture(name="client")
 async def signed_in(base_client: ApiClient) -> ApiClient:
     return await login(base_client)
+
+
+@pytest.fixture
+async def session(base_client: ApiClient) -> tuple[ApiClient, str]:
+    return base_client, "secret"

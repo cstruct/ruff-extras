@@ -378,7 +378,10 @@ fn requests_match_the_routes_of_the_application_of_the_client() {
         apps("shop/items.py", 8),
         ["shop_tests/items.py::test_read_item"]
     );
-    assert_eq!(apps("admin/__init__.py", 8), ["admin_tests/items.py"]);
+    assert_eq!(
+        apps("admin/__init__.py", 8),
+        ["admin_tests/items.py", "admin_tests/pairs.py"]
+    );
 }
 
 #[test]
@@ -386,12 +389,47 @@ fn methods_of_a_client_that_are_not_called_may_request_anything() {
     // `send = {"get": client.get, "head": client.head}` and `send[method]("/health")`: the
     // test depends on all routes of the application of the client, and on no other.
     assert_eq!(
-        apps("admin/__init__.py", 13),
-        ["admin_tests/items.py::test_methods"]
+        apps("admin/__init__.py", 13)[0],
+        "admin_tests/items.py::test_methods"
     );
     let (result, _) = affected_by_line("fastapi_apps", "admin/__init__.py", 13);
     assert_eq!(
         result.tests[0].trace,
+        ["<all routes of admin:app>", "admin:health"]
+    );
+}
+
+#[test]
+fn clients_are_followed_through_tuples() {
+    // The `session` fixture returns `base_client, "secret"`. `test_unpacked` requests with
+    // `client` of `client, token = session`, and `test_returned` with `client` of
+    // `client, item = await pair(base_client)`, where `pair` returns `client, 1`.
+    assert_eq!(
+        apps("shop/items.py", 18),
+        [
+            "shop_tests/pairs.py::test_unpacked",
+            "shop_tests/pairs.py::test_returned"
+        ]
+    );
+    let (result, _) = affected_by_line("fastapi_apps", "shop/items.py", 18);
+    assert_eq!(result.tests[0].trace, ["shop.items:delete_item"]);
+    // `session[0].put("/items/1")`
+    assert_eq!(
+        apps("shop/items.py", 23),
+        ["shop_tests/pairs.py::test_indexed"]
+    );
+}
+
+#[test]
+fn tuples_with_clients_used_in_other_ways_may_request_anything() {
+    // `sessions = [session]`, where the `session` fixture returns `client, "secret"`.
+    let (result, node_ids) = affected_by_line("fastapi_apps", "admin/__init__.py", 13);
+    assert_eq!(
+        node_ids,
+        ["admin_tests/items.py::test_methods", "admin_tests/pairs.py"]
+    );
+    assert_eq!(
+        result.tests[1].trace,
         ["<all routes of admin:app>", "admin:health"]
     );
 }
@@ -450,7 +488,7 @@ fn clients_sending_requests_over_the_network_are_not_followed() {
 fn methods_of_client_classes_affect_the_tests_calling_them() {
     let (result, node_ids) = affected_by_line("fastapi_apps", "lib/testing.py", 14);
     // The method is part of the class, which every test with a client depends on.
-    assert_eq!(node_ids.len(), 5);
+    assert_eq!(node_ids.len(), 7);
     let patch = result
         .tests
         .iter()

@@ -20,8 +20,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
-    Arguments, Expr, ExprCall, ExprContext, FStringPartRef, InterpolatedStringElement, Operator,
-    Stmt, StmtClassDef, StmtFunctionDef,
+    Arguments, Expr, ExprCall, ExprContext, ExprList, ExprSubscript, ExprTuple, FStringPartRef,
+    InterpolatedStringElement, Operator, Stmt, StmtClassDef, StmtFunctionDef,
 };
 
 use ruff_source_file::LineIndex;
@@ -193,6 +193,11 @@ enum ClientExpr {
     /// A call of a method of what another expression evaluates to:
     /// `create_client().with_token(token)`.
     Method(Box<ClientExpr>, String),
+    /// A tuple, with the elements that may be clients: `(client, token)`.
+    Tuple(Vec<Option<ClientExpr>>),
+    /// The element at an index of the tuple another expression evaluates to: `pair[0]`, or
+    /// `client` of `client, token = pair`.
+    Item(Box<ClientExpr>, usize),
 }
 
 /// The argument of a call a value is passed as.
@@ -247,6 +252,9 @@ struct Scope {
     returns: Vec<ClientExpr>,
     /// Expressions that may be clients and are not assigned to a name.
     unbound: Vec<ClientExpr>,
+    /// The elements of tuples that may be clients. The tuples they may be themselves are not
+    /// followed.
+    elements: Vec<ClientExpr>,
     /// The names imported inside the function, as the level and module of the import and the
     /// name imported.
     imports: HashMap<String, (u32, Option<String>, String)>,
@@ -312,6 +320,14 @@ pub(super) struct ApiInfo {
 fn string_literal(expr: &Expr) -> Option<String> {
     match expr {
         Expr::StringLiteral(string) => Some(string.value.to_str().to_string()),
+        _ => None,
+    }
+}
+
+/// The index of `subscript` when it is a literal, as in `pair[0]`.
+fn literal_index(subscript: &ExprSubscript) -> Option<usize> {
+    match &*subscript.slice {
+        Expr::NumberLiteral(number) => number.value.as_int()?.as_usize(),
         _ => None,
     }
 }
@@ -1059,6 +1075,9 @@ impl Scanner<'_> {
         let receiver = match &*call.func {
             Expr::Attribute(attribute) => match strip_await(&attribute.value) {
                 Expr::Call(inner) => self.call(inner).map(|receiver| (receiver, &attribute.attr)),
+                Expr::Subscript(_) => self
+                    .value(&attribute.value)
+                    .map(|receiver| (receiver, &attribute.attr)),
                 other => {
                     self.visit_expr(other);
                     None
@@ -1152,21 +1171,98 @@ impl Scanner<'_> {
     /// Handle an argument of a call of `callee`, returning the expression it is when it may
     /// be a client.
     fn argument(&mut self, argument: &Expr, callee: &DottedName, slot: Slot) -> Option<ClientExpr> {
-        let expr = match strip_await(argument) {
-            Expr::Name(name) if self.is_candidate(name.id.as_str()) => {
-                Some(ClientExpr::Name(name.id.to_string()))
-            }
-            Expr::Call(call) => self.call(call),
-            other => {
-                self.visit_expr(other);
-                None
-            }
-        }?;
+        let expr = self.value(argument)?;
         let callee = callee.clone();
         self.scope
             .uses
             .push((expr.clone(), Use::Argument { callee, slot }));
         Some(expr)
+    }
+
+    /// The expression `value` is when it may be a client or a tuple with clients: a name, a
+    /// call, a tuple or an element of one. Anything else is searched for clients it uses.
+    fn value(&mut self, value: &Expr) -> Option<ClientExpr> {
+        match strip_await(value) {
+            Expr::Name(name) if self.is_candidate(name.id.as_str()) => {
+                Some(ClientExpr::Name(name.id.to_string()))
+            }
+            Expr::Call(call) => self.call(call),
+            Expr::Tuple(tuple) => self.tuple(&tuple.elts),
+            Expr::Subscript(subscript) if literal_index(subscript).is_some() => {
+                let index = literal_index(subscript)?;
+                let tuple = match strip_await(&subscript.value) {
+                    Expr::Name(name) if self.is_candidate(name.id.as_str()) => {
+                        Some(ClientExpr::Name(name.id.to_string()))
+                    }
+                    Expr::Call(call) => self.call(call),
+                    other => {
+                        self.visit_expr(other);
+                        None
+                    }
+                }?;
+                Some(ClientExpr::Item(Box::new(tuple), index))
+            }
+            other => {
+                self.visit_expr(other);
+                None
+            }
+        }
+    }
+
+    /// The tuple of `elements`, when any of them may be a client.
+    fn tuple(&mut self, elements: &[Expr]) -> Option<ClientExpr> {
+        // `(first, *others)` has its elements at indexes that are not known.
+        if elements.iter().any(Expr::is_starred_expr) {
+            for element in elements {
+                self.visit_expr(element);
+            }
+            return None;
+        }
+        let elements: Vec<_> = elements
+            .iter()
+            .map(|element| match strip_await(element) {
+                Expr::Name(name) if self.is_candidate(name.id.as_str()) => {
+                    Some(ClientExpr::Name(name.id.to_string()))
+                }
+                Expr::Call(call) => self.call(call),
+                other => {
+                    self.visit_expr(other);
+                    None
+                }
+            })
+            .collect();
+        self.scope
+            .elements
+            .extend(elements.iter().flatten().cloned());
+        elements
+            .iter()
+            .any(Option::is_some)
+            .then_some(ClientExpr::Tuple(elements))
+    }
+
+    /// Handle `first, second = value`.
+    fn unpack(&mut self, targets: &[Expr], value: &Expr) {
+        let names = targets
+            .iter()
+            .filter_map(|target| target.as_name_expr())
+            .map(|name| name.id.as_str());
+        match strip_await(value) {
+            Expr::Tuple(tuple)
+                if tuple.elts.len() == targets.len()
+                    && !tuple.elts.iter().any(Expr::is_starred_expr) =>
+            {
+                for (name, value) in names.zip(&tuple.elts) {
+                    self.bind(name, value);
+                }
+            }
+            _ => {
+                if let Some(expr) = self.value(value) {
+                    for (index, name) in names.enumerate() {
+                        self.assign(name, ClientExpr::Item(Box::new(expr.clone()), index));
+                    }
+                }
+            }
+        }
     }
 
     /// Record an expression that may be a client and is not assigned to a name.
@@ -1209,6 +1305,11 @@ impl Scanner<'_> {
             Expr::Name(other) if self.is_candidate(other.id.as_str()) => {
                 self.assign(name, ClientExpr::Name(other.id.to_string()));
             }
+            Expr::Tuple(_) | Expr::Subscript(_) => {
+                if let Some(expr) = self.value(value) {
+                    self.assign(name, expr);
+                }
+            }
             value if is_string_expr(value) => {
                 let parts = if self.strings.contains_key(name) {
                     // Assigned more than once.
@@ -1239,18 +1340,8 @@ impl Scanner<'_> {
 
     /// Handle a value returned or yielded by the scope.
     fn returned(&mut self, value: &Expr) {
-        match strip_await(value) {
-            Expr::Name(name) if self.is_candidate(name.id.as_str()) => {
-                self.scope
-                    .returns
-                    .push(ClientExpr::Name(name.id.to_string()));
-            }
-            Expr::Call(call) => {
-                if let Some(expr) = self.call(call) {
-                    self.scope.returns.push(expr);
-                }
-            }
-            value => self.visit_expr(value),
+        if let Some(expr) = self.value(value) {
+            self.scope.returns.push(expr);
         }
     }
 }
@@ -1298,6 +1389,12 @@ impl<'ast> Visitor<'ast> for Scanner<'_> {
             }
             Stmt::Assign(assign) => match assign.targets.as_slice() {
                 [Expr::Name(name)] => self.bind(name.id.as_str(), &assign.value),
+                // `client, token = pair` names the elements of a tuple.
+                [Expr::Tuple(ExprTuple { elts, .. }) | Expr::List(ExprList { elts, .. })]
+                    if elts.iter().all(Expr::is_name_expr) =>
+                {
+                    self.unpack(elts, &assign.value);
+                }
                 _ => visitor::walk_stmt(self, stmt),
             },
             Stmt::AnnAssign(assign) => match (&*assign.target, &assign.value) {
@@ -1391,7 +1488,22 @@ impl<'ast> Visitor<'ast> for Scanner<'_> {
                             self.unbound(expr);
                         }
                     }
+                    Expr::Subscript(_) => {
+                        if let Some(expr) = self.value(value)
+                            && sends
+                        {
+                            self.unbound(expr);
+                        }
+                    }
                     other => self.visit_expr(other),
+                }
+            }
+            // An element of a tuple, like `pair[0]`, used in a way that is not followed.
+            Expr::Subscript(subscript)
+                if subscript.ctx == ExprContext::Load && literal_index(subscript).is_some() =>
+            {
+                if let Some(expr) = self.value(expr) {
+                    self.unbound(expr);
                 }
             }
             _ => visitor::walk_expr(self, expr),
@@ -2323,6 +2435,23 @@ impl Client {
     }
 }
 
+/// The elements of a tuple, with the clients among them.
+type Elements = Vec<Option<Client>>;
+
+/// The elements either of two tuples may have.
+fn merge_elements(mut elements: Elements, others: &Elements) -> Elements {
+    if elements.len() < others.len() {
+        elements.resize(others.len(), None);
+    }
+    for (element, other) in elements.iter_mut().zip(others) {
+        *element = match (element.take(), other) {
+            (Some(client), Some(other)) => Some(client.or(other)),
+            (client, other) => client.or_else(|| other.clone()),
+        };
+    }
+    elements
+}
+
 /// Which expressions of the scopes are clients, found by following clients from where they
 /// are created through fixtures, calls and return values.
 struct Clients<'g, 'w> {
@@ -2345,6 +2474,11 @@ struct Clients<'g, 'w> {
     parameters: HashMap<(ModuleId, usize, String), Client>,
     /// Names at the top level of modules holding a client.
     globals: HashMap<(ModuleId, String), Client>,
+    /// The same for tuples with clients: the names of scopes holding one, the functions and
+    /// fixtures returning one, and the names at the top level of modules holding one.
+    tuple_names: HashMap<(ModuleId, usize, String), Elements>,
+    tuple_providers: HashMap<(ModuleId, String), Elements>,
+    tuple_globals: HashMap<(ModuleId, String), Elements>,
     /// Parameters filled in by fixtures from outside of the workspace, and functions,
     /// annotated with a class of clients that always send their requests to an application.
     /// They are clients nothing more is known about, unless a client is followed to them.
@@ -2373,6 +2507,9 @@ impl<'g, 'w> Clients<'g, 'w> {
             providers: HashMap::new(),
             parameters: HashMap::new(),
             globals: HashMap::new(),
+            tuple_names: HashMap::new(),
+            tuple_providers: HashMap::new(),
+            tuple_globals: HashMap::new(),
             annotated_parameters: HashSet::new(),
             annotated_functions: HashSet::new(),
             use_annotations: false,
@@ -2585,6 +2722,7 @@ impl<'g, 'w> Clients<'g, 'w> {
                 return self.chaining.contains(method.as_str())
                     && self.passed(scope, receiver, visiting, parameters);
             }
+            ClientExpr::Tuple(_) | ClientExpr::Item(..) => return false,
         };
         // A name being followed already adds nothing.
         if visiting.contains(&name.as_str()) {
@@ -2661,6 +2799,78 @@ impl<'g, 'w> Clients<'g, 'w> {
             ClientExpr::Method(receiver, method) => self
                 .client(module, index, receiver)
                 .filter(|_| self.chaining.contains(method.as_str())),
+            ClientExpr::Tuple(_) => None,
+            ClientExpr::Item(tuple, item) => self
+                .tuple(module, index, tuple)
+                .and_then(|elements| elements.get(*item).cloned().flatten()),
+        }
+    }
+
+    /// The elements of the tuple `expr` evaluates to in a scope, if it is one with clients.
+    fn tuple(&mut self, module: ModuleId, index: usize, expr: &ClientExpr) -> Option<Elements> {
+        let elements: Elements = match expr {
+            ClientExpr::Tuple(elements) => elements
+                .iter()
+                .map(|element| self.client(module, index, element.as_ref()?))
+                .collect(),
+            ClientExpr::Name(name) => {
+                if let Some(elements) = self.tuple_names.get(&(module, index, name.clone())) {
+                    elements.clone()
+                } else if self.scope(module, index).locals.contains(name) {
+                    return None;
+                } else {
+                    self.graph
+                        .definitions(module, name, &[])
+                        .iter()
+                        .filter_map(|global| self.tuple_globals.get(global).cloned())
+                        .reduce(|a, b| merge_elements(a, &b))?
+                }
+            }
+            // A function returning a tuple. The clients in it are those the function is
+            // passed by any of its callers.
+            ClientExpr::Call(source) => self
+                .graph
+                .definitions(module, &source.callee.0, &source.callee.1)
+                .iter()
+                .filter_map(|function| self.tuple_providers.get(function).cloned())
+                .reduce(|a, b| merge_elements(a, &b))?,
+            ClientExpr::Method(..) | ClientExpr::Item(..) => return None,
+        };
+        elements.iter().any(Option::is_some).then_some(elements)
+    }
+
+    /// The clients in the tuple `expr` evaluates to in a scope.
+    fn in_tuple(&mut self, module: ModuleId, index: usize, expr: &ClientExpr) -> Vec<Client> {
+        let elements = self.tuple(module, index, expr).unwrap_or_default();
+        elements.into_iter().flatten().collect()
+    }
+
+    /// The clients code is handed with `expr`: the client it is, or those in the tuple it is.
+    fn handed(&mut self, module: ModuleId, index: usize, expr: &ClientExpr) -> Vec<Client> {
+        let mut clients = self.in_tuple(module, index, expr);
+        clients.extend(self.client(module, index, expr));
+        clients
+    }
+
+    /// Record that `key` holds a tuple of `elements`, besides those it is known to hold.
+    fn record_tuple<K: std::hash::Hash + Eq>(
+        map: &mut HashMap<K, Elements>,
+        key: K,
+        elements: Elements,
+        changed: &mut bool,
+    ) {
+        match map.get_mut(&key) {
+            Some(known) => {
+                let merged = merge_elements(known.clone(), &elements);
+                if merged != *known {
+                    *known = merged;
+                    *changed = true;
+                }
+            }
+            None => {
+                map.insert(key, elements);
+                *changed = true;
+            }
         }
     }
 
@@ -2702,6 +2912,7 @@ impl<'g, 'w> Clients<'g, 'w> {
         let graph = self.graph;
         let scope = self.scope(module, index);
         let mut names: Vec<(String, Client)> = Vec::new();
+        let mut tuples: Vec<(String, Elements)> = Vec::new();
 
         for (parameter, _) in &scope.parameters {
             let mut clients = Vec::new();
@@ -2718,6 +2929,11 @@ impl<'g, 'w> Clients<'g, 'w> {
                 }));
                 for fixture in pytest::fixture_definitions(graph, chain, parameter, from) {
                     clients.extend(self.provided(&fixture));
+                    tuples.extend(
+                        self.tuple_providers
+                            .get(&fixture)
+                            .map(|elements| (parameter.clone(), elements.clone())),
+                    );
                 }
             }
             clients.extend(
@@ -2738,9 +2954,25 @@ impl<'g, 'w> Clients<'g, 'w> {
             if let Some(client) = self.client(module, index, expr) {
                 names.push((name.clone(), client));
             }
+            if let Some(elements) = self.tuple(module, index, expr) {
+                tuples.push((name.clone(), elements));
+            }
         }
 
         let mut changed = false;
+        for (name, elements) in tuples {
+            if scope.symbol.is_none() {
+                let global = (module, name.clone());
+                Self::record_tuple(
+                    &mut self.tuple_globals,
+                    global,
+                    elements.clone(),
+                    &mut changed,
+                );
+            }
+            let key = (module, index, name);
+            Self::record_tuple(&mut self.tuple_names, key, elements, &mut changed);
+        }
         for (name, client) in names {
             if scope.symbol.is_none() {
                 let global = (module, name.clone());
@@ -2758,6 +2990,12 @@ impl<'g, 'w> Clients<'g, 'w> {
             if let Some(client) = provided.into_iter().reduce(|a, b| a.or(&b)) {
                 let key = (module, function.clone());
                 Self::record(&mut self.providers, key, client, &mut changed);
+            }
+            for returned in &scope.returns {
+                if let Some(elements) = self.tuple(module, index, returned) {
+                    let key = (module, function.clone());
+                    Self::record_tuple(&mut self.tuple_providers, key, elements, &mut changed);
+                }
             }
         }
 
@@ -3107,6 +3345,8 @@ pub(super) fn add_api_edges(graph_mut: &mut Graph) {
                         Use::Argument { callee, .. } => clients.is_followed(module, callee),
                         Use::Escape => false,
                     };
+                    // A tuple is not followed into the function it is passed to.
+                    unbounded.extend(clients.in_tuple(module, index, expr));
                     if !is_followed {
                         unbounded.extend(clients.client(module, index, expr));
                     }
@@ -3128,12 +3368,16 @@ pub(super) fn add_api_edges(graph_mut: &mut Graph) {
             }
             if !clients.is_client_method(module, index) {
                 for expr in &scope.unbound {
-                    unbounded.extend(clients.client(module, index, expr));
+                    unbounded.extend(clients.handed(module, index, expr));
+                }
+                // A tuple in a tuple is not followed.
+                for expr in &scope.elements {
+                    unbounded.extend(clients.in_tuple(module, index, expr));
                 }
                 // Only functions at the top level are followed to their callers.
                 if scope.function.is_none() && scope.symbol.is_some() {
                     for expr in &scope.returns {
-                        unbounded.extend(clients.client(module, index, expr));
+                        unbounded.extend(clients.handed(module, index, expr));
                     }
                 }
             }

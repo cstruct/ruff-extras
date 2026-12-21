@@ -13,3 +13,8 @@ def anyio_backend():
 async def client():
     async with ApiClient(app) as client:
         yield client
+
+
+@pytest.fixture
+async def session(client):
+    return client, "secret"

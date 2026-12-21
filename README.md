@@ -392,8 +392,11 @@ def test_read_item(client):
   network, to other services, and are not followed. A client is followed from where it is
   created: through assignments (also by `with ... as` and `for ... in (a, b)`), fixtures
   returning or yielding it, functions it is passed to and returned from, `cast`, and methods
-  returning a client such as `client.with_token(token)`. Parameters annotated as a client are
-  clients too when they are filled in by a fixture from outside of the workspace.
+  returning a client such as `client.with_token(token)`. A client in a tuple is followed too,
+  when a fixture or function returns `client, token` and the tuple is unpacked, as in
+  `client, token = session`, or an element of it is taken, as in `session[0]`. Parameters
+  annotated as a client are clients too when they are filled in by a fixture from outside of
+  the workspace.
 - **Requests** are calls of `get`, `post`, `put`, `patch`, `delete`, `head`, `options`,
   `request`, `stream` and `websocket_connect` on a client. A request depends on the handlers
   of the routes its method and URL match. URLs can be string literals, f-strings,
@@ -416,10 +419,11 @@ created with a `base_url` that has a path.
 A test depends on the handlers of *all* routes of the application of its client when its
 requests cannot be told: the URL is computed in a way that is not followed, or the client is
 handed to code that is not followed, such as a class, an attribute like `self.client` or a
-container. So is a method of it that is not called, like `client.get` in
-`send = {"get": client.get}`. When the application is not known either, that is all routes of
-the workspace. The `trace` of a test tells, with a step like `<all routes of shop:app>`. The methods a client
-subclass of the workspace adds are followed: their requests are those of the tests calling
+container other than a tuple. So is a method of it that is not called, like `client.get` in
+`send = {"get": client.get}`, and a tuple holding it that is used in another way than being
+unpacked or indexed. When the application is not known either, that is all routes of the
+workspace. The `trace` of a test tells, with a step like `<all routes of shop:app>`. The
+methods a client subclass of the workspace adds are followed: their requests are those of the tests calling
 them. Middleware, exception handlers and event handlers (`@app.middleware`,
 `@app.exception_handler`, `@app.on_event`) are dependencies of every test sending requests.
 
