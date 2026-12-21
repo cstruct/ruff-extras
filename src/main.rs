@@ -244,11 +244,21 @@ fn affected(affected: AffectedCommand, cwd: PathBuf) -> Result<ExitCode> {
     // Paths in git diffs are relative to the repository root.
     let base_path = repository_root.as_deref().unwrap_or(&cwd);
     let changed_files = changed_files_from_diff(&diff, base_path);
+    // Workspace paths are canonical.
+    let paths = affected
+        .paths
+        .iter()
+        .map(|path| {
+            cwd.join(path)
+                .canonicalize()
+                .with_context(|| format!("Failed to resolve `{}`", path.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let result = match affected.trace {
         AffectedTrace::Dependencies => {
-            workspace.affected(changed_files.iter().map(|file| &file.path))
+            workspace.affected_in(changed_files.iter().map(|file| &file.path), &paths)
         }
-        AffectedTrace::Imports => workspace.affected_by_imports(&changed_files),
+        AffectedTrace::Imports => workspace.affected_by_imports_in(&changed_files, &paths),
     };
 
     use std::io::Write as _;

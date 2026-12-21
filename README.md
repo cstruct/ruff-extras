@@ -219,6 +219,18 @@ git repository root. Each changed file belongs to the member with the deepest di
 containing it; files outside every member, such as a virtual root's `uv.lock`, are listed under
 `unowned_files` in the JSON output.
 
+Pass files or directories to only list the packages affected through them: the packages inside
+a directory, and the package a file or directory belongs to. Nothing is printed when none of
+them is affected, which makes this a check of whether something needs to be rebuilt or deployed:
+
+```bash
+# Only the affected packages under apps/
+ruff-extras affected --base origin/main apps/
+
+# Is apps/api affected?
+[ -n "$(ruff-extras affected --base origin/main apps/api)" ] && echo "deploy api"
+```
+
 ### Tracing imports
 
 By default any change to a package affects everything depending on it. With `--trace imports`,
@@ -248,6 +260,18 @@ when `tests/` is not a package. A file is treated as entirely changed when the
 diff has no line information for it (lists of paths, deleted or renamed-away files), and a
 change to a member's `pyproject.toml` changes all of its modules. The JSON output lists the
 changed symbols under `changed_symbols`.
+
+Paths narrow the trace to the code inside them. A package is then only affected by what its
+modules in the paths reach, and by changes to its files in them, so a path can single out part
+of a package:
+
+```bash
+# Packages under apps/ whose code reaches a changed symbol
+ruff-extras affected --trace imports --base origin/main apps/
+
+# Is the code in this directory affected, wherever in the workspace the change is?
+ruff-extras affected --trace imports --base origin/main packages/core/src/core/billing/
+```
 
 Imports that cannot be seen statically, such as `importlib.import_module`, entry points or data
 files read at runtime, are not followed.
@@ -313,9 +337,12 @@ Changes are mapped to symbols and followed through imports and references exactl
 git repository, is treated as a single package. Code outside every workspace member, such as
 tests next to a virtual workspace root, is included as well.
 
-Tests are found the way pytest finds them by default: `test*` functions, and `test*` methods of
-`Test*` classes and of `unittest.TestCase` subclasses, in `test_*.py` and `*_test.py` files. Each
-test is traced on its own, so changing one method of a test class, or a function only some tests
+Tests are found the way pytest finds them: `test*` functions, and `test*` methods of `Test*`
+classes and of `unittest.TestCase` subclasses, in `test_*.py` and `*_test.py` files, or what the
+`python_files`, `python_classes` and `python_functions` settings say. The settings are read
+from `pytest.ini`, `pyproject.toml`, `tox.ini` or `setup.cfg` in the directory of a package and
+in its parent directories up to the workspace root. Which of those pytest uses depends on where
+it is run, so a test is what any of them collects. Each test is traced on its own, so changing one method of a test class, or a function only some tests
 call, selects only those tests. Changing other code in a test class selects the whole class, as
 does a change reaching its base classes, whose tests it inherits.
 
@@ -324,7 +351,10 @@ Besides what it references, a test depends on:
 - the fixtures it requests through parameters, `usefixtures` marks (on the test, its classes or
   in `pytestmark`) and `request.getfixturevalue("name")`. Fixtures are looked up like pytest
   does: in the test's module, then in the `conftest.py` of its directory and of each parent
-  directory, including fixtures imported there and fixtures overriding one of the same name
+  directory, including fixtures imported there, fixtures named with `name=`, and fixtures
+  overriding one of the same name. A fixture that is not found there is registered in a way
+  that is not followed, and is taken to be the fixtures of that name in the same package, or
+  else anywhere in the workspace
 - the fixtures those fixtures request, and autouse fixtures
 - the hooks (`pytest_*`) and module-level code of those `conftest.py` files, and everything in
   the modules listed in `pytest_plugins`
@@ -355,28 +385,42 @@ def test_read_item(client):
   `head`, `options`, `trace`, `api_route` or `websocket`, or passed to `add_api_route` and
   alike. Their paths are put together from the `prefix` of the `APIRouter` and of the
   `include_router` and `mount` calls leading from the `FastAPI` application to it.
-- **Clients** are instances of `Client` and `AsyncClient` of `httpx` (or `httpx2`), of the
-  `TestClient` of Starlette and FastAPI, and of their subclasses in the workspace. A name holds a client when
-  it is assigned one (also by `with ... as`), is a parameter filled in by a fixture that
-  returns or yields one, has a client class in its annotation, or is passed one by a caller.
-  Fixtures and functions returning a client they were given, or having a client class in
-  their return annotation, provide a client too.
+- **Clients** are what send requests to an application in the process: instances of the
+  `TestClient` of Starlette and FastAPI, of `Client` and `AsyncClient` of `httpx` (or `httpx2`)
+  created with an `app` or `transport` argument or a `base_url` on a test host, and of their
+  subclasses in the workspace. Clients created without those send their requests over the
+  network, to other services, and are not followed. A client is followed from where it is
+  created: through assignments (also by `with ... as` and `for ... in (a, b)`), fixtures
+  returning or yielding it, functions it is passed to and returned from, `cast`, and methods
+  returning a client such as `client.with_token(token)`. Parameters annotated as a client are
+  clients too when they are filled in by a fixture from outside of the workspace.
 - **Requests** are calls of `get`, `post`, `put`, `patch`, `delete`, `head`, `options`,
-  `request`, `stream` and `websocket_connect` on such a name. A request depends on the handlers
+  `request`, `stream` and `websocket_connect` on a client. A request depends on the handlers
   of the routes its method and URL match. URLs can be string literals, f-strings,
-  concatenations, `str.format` calls and `url_path_for("name")`, and may use string constants
-  and local variables; values that are not known match any path segment. Absolute URLs to
-  other hosts than the test server are skipped.
+  concatenations, `str.format` calls and `url_path_for("name")`, and may use string constants,
+  local variables, and functions returning such a string, like `item_url(item_id)`. Values
+  that are not known match any path segment. Absolute URLs to other hosts than the test
+  server are skipped.
+
+A client is tied to the application it is created with, when that is an application at the top
+level of a module, also of a class deriving from `FastAPI`. Its requests then only match the
+routes of that application, so services with the same paths are kept apart. Routes registered
+with an application created inside a function are only reached through that function, like the
+routes a test defines for itself.
 
 When part of a path is not known, the rest still has to match: a route included with
 `prefix=settings.API_PREFIX` matches requests ending in its path, and a request for
 `f"{base}/items/1"` matches routes ending in `/items/{item_id}`. The same applies to clients
 created with a `base_url` that has a path.
 
-A test depends on the handlers of *all* routes when its requests cannot be told: the URL is
-computed in a way that is not followed, or the client is handed to code that is not followed,
-such as a class, an attribute like `self.client`, a container, or a method that a client
-subclass adds. Middleware, exception handlers and event handlers (`@app.middleware`,
+A test depends on the handlers of *all* routes of the application of its client when its
+requests cannot be told: the URL is computed in a way that is not followed, or the client is
+handed to code that is not followed, such as a class, an attribute like `self.client` or a
+container. So is a method of it that is not called, like `client.get` in
+`send = {"get": client.get}`. When the application is not known either, that is all routes of
+the workspace. The `trace` of a test tells, with a step like `<all routes of shop:app>`. The methods a client
+subclass of the workspace adds are followed: their requests are those of the tests calling
+them. Middleware, exception handlers and event handlers (`@app.middleware`,
 `@app.exception_handler`, `@app.on_event`) are dependencies of every test sending requests.
 
 Dependencies declared with `Depends` are followed from the routes they apply to, so changing
@@ -398,9 +442,6 @@ router, or a call including a router is modified or removed, the tests that requ
 route at its old path cannot be told, so all tests sending requests are selected. Adding a
 route only selects the tests requesting it.
 
-Requests match the routes of every application in the workspace, as it is not followed which
-application a client sends its requests to.
-
 The lines of a diff are looked up in the files on disk. When a range does not end at the commit
 that is checked out, or there are uncommitted changes, the files that differ from the end of the
 range are treated as changed entirely, which selects more tests than necessary.
@@ -409,10 +450,10 @@ Not everything a test depends on is visible in its code. These are not followed:
 
 - files that are not Python, such as test data, `uv.lock` and pytest configuration
 - names in strings, such as `mock.patch("package.module.name")`, and dynamic imports
-- fixtures from installed plugins, and custom `python_files`, `python_classes` and
-  `python_functions` settings
+- fixtures from installed plugins
 - requests sent by clients that are not created in the workspace, such as one provided by a
   fixture of an installed plugin, unless the parameter holding it is annotated as a client
+- requests sent over the network to an application under test that runs as a server of its own
 
 ## Known Limitations
 

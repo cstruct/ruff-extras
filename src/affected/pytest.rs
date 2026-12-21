@@ -94,9 +94,88 @@ pub(super) struct PytestInfo {
 
 #[derive(Debug)]
 struct Fixture {
+    /// The symbol of the module holding the function of the fixture, which has another name
+    /// than the fixture when it is given one with `name=`.
+    function: String,
     /// The fixtures requested by the fixture.
     requested: Vec<String>,
     autouse: bool,
+}
+
+/// Where fixtures are found by name.
+#[derive(Debug, Default)]
+pub(super) struct FixtureIndex {
+    /// Per module, the fixtures visible in it by name, as the modules defining them and
+    /// their names there: its own fixtures, and those it imports.
+    visible: Vec<HashMap<String, Vec<(ModuleId, String)>>>,
+    /// The modules defining a fixture of each name.
+    by_name: HashMap<String, Vec<ModuleId>>,
+}
+
+impl FixtureIndex {
+    pub(super) fn build(graph: &Graph) -> Self {
+        let modules = 0..graph.modules.len();
+        let mut index = Self {
+            visible: vec![HashMap::new(); graph.modules.len()],
+            by_name: HashMap::new(),
+        };
+        for module in modules.clone() {
+            for name in graph.modules[module].pytest.fixtures.keys() {
+                index.visible[module].insert(name.clone(), vec![(module, name.clone())]);
+                index.by_name.entry(name.clone()).or_default().push(module);
+            }
+        }
+        // Fixtures are visible where their functions are imported, under any name.
+        for module in modules.clone() {
+            for imported in graph.imported_names(module) {
+                for (defined, function) in graph.definitions(module, imported, &[]) {
+                    let fixtures = &graph.modules[defined].pytest.fixtures;
+                    for (name, fixture) in fixtures {
+                        let visible = index.visible[module].entry(name.clone()).or_default();
+                        if fixture.function == function
+                            && !visible.contains(&(defined, name.clone()))
+                        {
+                            visible.push((defined, name.clone()));
+                        }
+                    }
+                    index.visible[module].retain(|_, visible| !visible.is_empty());
+                }
+            }
+        }
+        // And where their modules are imported with `from module import *`.
+        for module in modules {
+            let member = graph.modules[module].member;
+            for star in &graph.stars[module] {
+                for target in graph.candidates(star, member) {
+                    for (name, defined) in index.visible[target].clone() {
+                        index.visible[module].entry(name).or_insert(defined);
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    /// The fixtures of a name registered in ways that are not followed, such as by a plugin:
+    /// those of the workspace member of `module`, or else of the whole workspace.
+    fn anywhere<'g>(&'g self, graph: &'g Graph, module: ModuleId, name: &str) -> Vec<ModuleId> {
+        let modules = self
+            .by_name
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let member = graph.modules[module].member;
+        let local: Vec<_> = modules
+            .iter()
+            .copied()
+            .filter(|&module| graph.modules[module].member == member)
+            .collect();
+        if local.is_empty() {
+            modules.to_vec()
+        } else {
+            local
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -114,30 +193,235 @@ struct TestItem {
     class_with_tests: Option<bool>,
 }
 
-/// Whether pytest collects tests from `path` with its default `python_files`.
-pub(super) fn is_test_file(path: &Path) -> bool {
-    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-        return false;
-    };
-    path.extension().is_some_and(|extension| extension == "py")
-        && (stem.starts_with("test_") || stem.ends_with("_test"))
+/// What pytest collects as tests, from its `python_files`, `python_classes` and
+/// `python_functions` settings.
+#[derive(Debug, Clone)]
+pub(super) struct Collection {
+    files: Vec<String>,
+    classes: Vec<String>,
+    functions: Vec<String>,
 }
 
-/// Whether pytest collects `function` as a test with its default `python_functions`.
-pub(super) fn is_test_function(function: &StmtFunctionDef) -> bool {
-    function.name.as_str().starts_with("test") && fixture_autouse(function).is_none()
+impl Default for Collection {
+    fn default() -> Self {
+        Self {
+            files: Settings::DEFAULT_FILES.map(str::to_string).to_vec(),
+            classes: Settings::DEFAULT_CLASSES.map(str::to_string).to_vec(),
+            functions: Settings::DEFAULT_FUNCTIONS.map(str::to_string).to_vec(),
+        }
+    }
 }
 
-/// Whether pytest collects tests from `class`: by its default `python_classes`, or because it
-/// looks like a `unittest.TestCase`.
-pub(super) fn is_test_class(class: &StmtClassDef) -> bool {
-    class.name.as_str().starts_with("Test")
-        || class.arguments.as_ref().is_some_and(|arguments| {
-            arguments
-                .args
-                .iter()
-                .any(|base| callee_name(base).is_some_and(|name| name.ends_with("TestCase")))
+/// The collection settings of one pytest configuration file. Settings that are not given are
+/// `None`.
+#[derive(Debug, Default)]
+struct Settings {
+    files: Option<Vec<String>>,
+    classes: Option<Vec<String>>,
+    functions: Option<Vec<String>>,
+}
+
+impl Settings {
+    const DEFAULT_FILES: [&'static str; 2] = ["test_*.py", "*_test.py"];
+    const DEFAULT_CLASSES: [&'static str; 1] = ["Test"];
+    const DEFAULT_FUNCTIONS: [&'static str; 1] = ["test"];
+
+    /// Read the pytest configuration in `directory`, if it has one, from the files pytest
+    /// looks for in its order of preference.
+    fn read(directory: &Path) -> Option<Self> {
+        let read = |name: &str| std::fs::read_to_string(directory.join(name)).ok();
+        let ini = |name: &str, section: &str| {
+            let values = ini_section(&read(name)?, section)?;
+            let list = |key: &str| {
+                values
+                    .get(key)
+                    .map(|value| value.split_whitespace().map(str::to_string).collect())
+            };
+            Some(Self {
+                files: list("python_files"),
+                classes: list("python_classes"),
+                functions: list("python_functions"),
+            })
+        };
+        ini("pytest.ini", "pytest")
+            .or_else(|| ini(".pytest.ini", "pytest"))
+            .or_else(|| Self::from_pyproject(&read("pyproject.toml")?))
+            .or_else(|| ini("tox.ini", "pytest"))
+            .or_else(|| ini("setup.cfg", "tool:pytest"))
+    }
+
+    fn from_pyproject(contents: &str) -> Option<Self> {
+        let pyproject: toml::Value = toml::from_str(contents).ok()?;
+        let pytest = pyproject.get("tool")?.get("pytest")?;
+        // `[tool.pytest.ini_options]`, or the settings directly in `[tool.pytest]`.
+        let options = pytest.get("ini_options").unwrap_or(pytest);
+        let list = |key: &str| match options.get(key)? {
+            toml::Value::String(value) => {
+                Some(value.split_whitespace().map(str::to_string).collect())
+            }
+            toml::Value::Array(values) => Some(
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str().map(str::to_string))
+                    .collect(),
+            ),
+            _ => None,
+        };
+        Some(Self {
+            files: list("python_files"),
+            classes: list("python_classes"),
+            functions: list("python_functions"),
         })
+    }
+}
+
+/// The settings of a section of an INI file, with the lines continuing a value joined to it.
+fn ini_section(contents: &str, section: &str) -> Option<HashMap<String, String>> {
+    let mut values: Option<HashMap<String, String>> = None;
+    let mut last_key: Option<String> = None;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some(name) = trimmed
+            .strip_prefix('[')
+            .and_then(|name| name.strip_suffix(']'))
+        {
+            if values.is_some() {
+                break;
+            }
+            if name.trim() == section {
+                values = Some(HashMap::new());
+            }
+            last_key = None;
+            continue;
+        }
+        let Some(values) = &mut values else {
+            continue;
+        };
+        if line.starts_with(char::is_whitespace) {
+            if let Some(value) = last_key.as_ref().and_then(|key| values.get_mut(key)) {
+                value.push(' ');
+                value.push_str(trimmed);
+            }
+        } else if let Some((key, value)) = trimmed.split_once(['=', ':']) {
+            let key = key.trim().to_string();
+            values.insert(key.clone(), value.trim().to_string());
+            last_key = Some(key);
+        }
+    }
+    values
+}
+
+impl Collection {
+    /// The settings for the files in `directory`, from the pytest configuration in it and in
+    /// each of its parent directories up to `root`. Which of those pytest uses depends on
+    /// where it is run and with which arguments, so a test is what any of them collects.
+    pub(super) fn discover(directory: &Path, root: &Path) -> Self {
+        let settings: Vec<_> = directory
+            .ancestors()
+            .take_while(|ancestor| ancestor.starts_with(root))
+            .filter_map(Settings::read)
+            .collect();
+        if settings.is_empty() {
+            return Self::default();
+        }
+        fn merged<const N: usize>(
+            settings: &[Settings],
+            given: impl Fn(&Settings) -> &Option<Vec<String>>,
+            default: [&str; N],
+        ) -> Vec<String> {
+            let mut merged: Vec<String> = Vec::new();
+            for settings in settings {
+                let patterns = match given(settings) {
+                    Some(patterns) => patterns.clone(),
+                    None => default.map(str::to_string).to_vec(),
+                };
+                for pattern in patterns {
+                    if !merged.contains(&pattern) {
+                        merged.push(pattern);
+                    }
+                }
+            }
+            merged
+        }
+        Self {
+            files: merged(
+                &settings,
+                |settings| &settings.files,
+                Settings::DEFAULT_FILES,
+            ),
+            classes: merged(
+                &settings,
+                |settings| &settings.classes,
+                Settings::DEFAULT_CLASSES,
+            ),
+            functions: merged(
+                &settings,
+                |settings| &settings.functions,
+                Settings::DEFAULT_FUNCTIONS,
+            ),
+        }
+    }
+
+    /// Whether pytest collects tests from `path`, an absolute path.
+    pub(super) fn is_test_file(&self, path: &Path) -> bool {
+        if path.extension().is_none_or(|extension| extension != "py") {
+            return false;
+        }
+        let (Some(name), Some(full)) = (
+            path.file_name().and_then(|name| name.to_str()),
+            path.to_str(),
+        ) else {
+            return false;
+        };
+        // Like `fnmatch`, where `*` also matches the separators of a path.
+        let options = glob::MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: false,
+            require_literal_leading_dot: false,
+        };
+        self.files.iter().any(|pattern| {
+            // Patterns without a directory are matched against the name of the file, and
+            // others against the end of its path.
+            let (pattern, text) = if !pattern.contains('/') {
+                (pattern.clone(), name)
+            } else if pattern.starts_with('/') {
+                (pattern.clone(), full)
+            } else {
+                (format!("*/{pattern}"), full)
+            };
+            glob::Pattern::new(&pattern).is_ok_and(|pattern| pattern.matches_with(text, options))
+        })
+    }
+
+    /// Whether `name` starts with one of `patterns`, or matches one that is a glob.
+    fn matches_name(patterns: &[String], name: &str) -> bool {
+        patterns.iter().any(|pattern| {
+            name.starts_with(pattern.as_str())
+                || (pattern.contains(['*', '?', '['])
+                    && glob::Pattern::new(pattern).is_ok_and(|pattern| pattern.matches(name)))
+        })
+    }
+
+    /// Whether pytest collects `function` as a test.
+    pub(super) fn is_test_function(&self, function: &StmtFunctionDef) -> bool {
+        Self::matches_name(&self.functions, function.name.as_str())
+            && fixture_autouse(function).is_none()
+    }
+
+    /// Whether pytest collects tests from `class`: by its name, or because it looks like a
+    /// `unittest.TestCase`.
+    pub(super) fn is_test_class(&self, class: &StmtClassDef) -> bool {
+        Self::matches_name(&self.classes, class.name.as_str())
+            || class.arguments.as_ref().is_some_and(|arguments| {
+                arguments
+                    .args
+                    .iter()
+                    .any(|base| callee_name(base).is_some_and(|name| name.ends_with("TestCase")))
+            })
+    }
 }
 
 /// The symbol for the code shared by the tests of the test class with symbol `class`.
@@ -241,30 +525,51 @@ pub(super) fn is_fixture(function: &StmtFunctionDef) -> bool {
     fixture_autouse(function).is_some()
 }
 
-/// The fixture defined by `function`, if any.
-fn fixture(function: &StmtFunctionDef) -> Option<Fixture> {
+/// The fixture defined by `function`, if any, and its name.
+fn fixture(function: &StmtFunctionDef) -> Option<(String, Fixture)> {
     let autouse = fixture_autouse(function)?;
-    Some(Fixture {
-        requested: requested_fixtures(function),
-        autouse,
-    })
+    // `@pytest.fixture(name="client")` gives the fixture another name than its function.
+    let name = function
+        .decorator_list
+        .iter()
+        .filter_map(|decorator| decorator.expression.as_call_expr())
+        .filter(|call| callee_name(&call.func) == Some("fixture"))
+        .find_map(|call| string_literal(&call.arguments.find_keyword("name")?.value))
+        .unwrap_or_else(|| function.name.id.to_string());
+    Some((
+        name,
+        Fixture {
+            function: function.name.id.to_string(),
+            requested: requested_fixtures(function),
+            autouse,
+        },
+    ))
 }
 
 impl PytestInfo {
-    pub(super) fn collect(body: &[Stmt], is_test_file: bool) -> Self {
+    /// Whether the fixture `name` of the module is defined by `function`.
+    pub(super) fn is_fixture_of(&self, name: &str, function: &str) -> bool {
+        self.fixtures
+            .get(name)
+            .is_some_and(|fixture| fixture.function == function)
+    }
+
+    /// Collect the tests and fixtures of a module. `tests` is what pytest collects as tests
+    /// from the module, or `None` when it does not collect any.
+    pub(super) fn collect(body: &[Stmt], tests: Option<&Collection>) -> Self {
         let mut info = Self::default();
-        info.collect_module(body, is_test_file);
+        info.collect_module(body, tests);
         info
     }
 
-    fn collect_module(&mut self, body: &[Stmt], is_test_file: bool) {
+    fn collect_module(&mut self, body: &[Stmt], tests: Option<&Collection>) {
         for stmt in body {
             match stmt {
                 Stmt::FunctionDef(function) => {
                     let name = function.name.id.to_string();
-                    if let Some(fixture) = fixture(function) {
-                        self.fixtures.insert(name, fixture);
-                    } else if is_test_file && is_test_function(function) {
+                    if let Some((fixture_name, fixture)) = fixture(function) {
+                        self.fixtures.insert(fixture_name, fixture);
+                    } else if tests.is_some_and(|tests| tests.is_test_function(function)) {
                         self.items.push(TestItem {
                             symbol: name.clone(),
                             name,
@@ -274,8 +579,10 @@ impl PytestInfo {
                         });
                     }
                 }
-                Stmt::ClassDef(class) if is_test_file && is_test_class(class) => {
-                    self.collect_class(class, class.name.id.to_string(), &[], &[]);
+                Stmt::ClassDef(class) => {
+                    if let Some(tests) = tests.filter(|tests| tests.is_test_class(class)) {
+                        self.collect_class(class, class.name.id.to_string(), &[], &[], tests);
+                    }
                 }
                 Stmt::Assign(assign) => {
                     for target in &assign.targets {
@@ -289,21 +596,21 @@ impl PytestInfo {
                 }
                 // Tests and fixtures may be defined conditionally.
                 Stmt::If(if_stmt) => {
-                    self.collect_module(&if_stmt.body, is_test_file);
+                    self.collect_module(&if_stmt.body, tests);
                     for clause in &if_stmt.elif_else_clauses {
-                        self.collect_module(&clause.body, is_test_file);
+                        self.collect_module(&clause.body, tests);
                     }
                 }
                 Stmt::Try(try_stmt) => {
-                    self.collect_module(&try_stmt.body, is_test_file);
+                    self.collect_module(&try_stmt.body, tests);
                     for handler in &try_stmt.handlers {
                         let ruff_python_ast::ExceptHandler::ExceptHandler(handler) = handler;
-                        self.collect_module(&handler.body, is_test_file);
+                        self.collect_module(&handler.body, tests);
                     }
-                    self.collect_module(&try_stmt.orelse, is_test_file);
-                    self.collect_module(&try_stmt.finalbody, is_test_file);
+                    self.collect_module(&try_stmt.orelse, tests);
+                    self.collect_module(&try_stmt.finalbody, tests);
                 }
-                Stmt::With(with) => self.collect_module(&with.body, is_test_file),
+                Stmt::With(with) => self.collect_module(&with.body, tests),
                 _ => {}
             }
         }
@@ -337,6 +644,7 @@ impl PytestInfo {
         name: String,
         scopes: &[String],
         inherited: &[String],
+        tests: &Collection,
     ) {
         let mut requested = inherited.to_vec();
         for decorator in &class.decorator_list {
@@ -347,8 +655,8 @@ impl PytestInfo {
             match stmt {
                 Stmt::FunctionDef(function) => match fixture(function) {
                     // Fixtures of the class may be requested by any of its tests.
-                    Some(fixture) => requested.extend(fixture.requested),
-                    None => has_tests |= is_test_function(function),
+                    Some((_, fixture)) => requested.extend(fixture.requested),
+                    None => has_tests |= tests.is_test_function(function),
                 },
                 Stmt::Assign(assign) => {
                     let is_pytestmark = assign
@@ -376,7 +684,7 @@ impl PytestInfo {
         scopes.push(scope);
         for stmt in &class.body {
             match stmt {
-                Stmt::FunctionDef(function) if is_test_function(function) => {
+                Stmt::FunctionDef(function) if tests.is_test_function(function) => {
                     let test = format!("{name}::{}", function.name.id);
                     let mut requested = requested.clone();
                     requested.extend(requested_fixtures(function));
@@ -388,9 +696,9 @@ impl PytestInfo {
                         class_with_tests: None,
                     });
                 }
-                Stmt::ClassDef(nested) if is_test_class(nested) => {
+                Stmt::ClassDef(nested) if tests.is_test_class(nested) => {
                     let nested_name = format!("{name}::{}", nested.name.id);
-                    self.collect_class(nested, nested_name, &scopes, &requested);
+                    self.collect_class(nested, nested_name, &scopes, &requested, tests);
                 }
                 _ => {}
             }
@@ -431,16 +739,37 @@ impl FixtureResolver<'_, '_> {
                 self.targets
                     .push(Target::StarImported(module, name.to_string()));
             }
-            if let Some(fixture) = graph.modules[module].pytest.fixtures.get(name) {
-                for requested in &fixture.requested {
-                    // A fixture requesting its own name overrides the one further up.
-                    let from = if requested == name { index + 1 } else { 0 };
-                    self.request(requested, from);
+            if let Some(fixtures) = graph.fixture_index.visible[module].get(name) {
+                for (defined, fixture) in fixtures {
+                    self.fixture(*defined, fixture, index);
                 }
                 return;
             }
-            // Names that are bound but not defined as fixtures here may be imported fixtures,
-            // or unrelated; keep looking to be safe.
+            // Names that are bound but not fixtures here may be unrelated; keep looking.
+        }
+        // Not found where pytest looks: the fixture is built in, or registered in a way that
+        // is not followed.
+        if let Some(&module) = chain.first() {
+            for defined in graph.fixture_index.anywhere(graph, module, name) {
+                self.fixture(defined, name, chain.len());
+            }
+        }
+    }
+
+    /// Depend on the fixture `name` of `module`, found at `index` of the chain, and on the
+    /// fixtures it requests.
+    fn fixture(&mut self, module: ModuleId, name: &str, index: usize) {
+        let Some(fixture) = self.graph.modules[module].pytest.fixtures.get(name) else {
+            return;
+        };
+        self.targets.push(Target::Node(NodeKey::Symbol(
+            module,
+            fixture.function.clone(),
+        )));
+        for requested in &fixture.requested {
+            // A fixture requesting its own name overrides the one further up.
+            let from = if requested == name { index + 1 } else { 0 };
+            self.request(requested, from);
         }
     }
 }
@@ -469,28 +798,34 @@ pub(super) fn conftest_chain(graph: &Graph, module: ModuleId) -> Vec<ModuleId> {
 
 /// Where the fixture `name` is defined, as modules and the names of the fixture functions.
 /// `chain` are the modules searched, nearest first, starting from index `from`. Fixtures
-/// imported into those modules are followed to their definitions, and fixtures of the plugins
-/// they load are used when nothing else is found.
+/// imported into those modules are followed to their definitions. When nothing is found, the
+/// fixtures of the plugins they load are used, and else those of the name anywhere.
 pub(super) fn fixture_definitions(
     graph: &Graph,
     chain: &[ModuleId],
     name: &str,
     from: usize,
 ) -> Vec<(ModuleId, String)> {
-    let fixtures_of = |module: ModuleId| -> Vec<(ModuleId, String)> {
-        graph
-            .definitions(module, name, &[])
-            .into_iter()
-            .filter(|(module, name)| graph.modules[*module].pytest.fixtures.contains_key(name))
+    let index = &graph.fixture_index;
+    let functions = |fixtures: &[(ModuleId, String)]| -> Vec<(ModuleId, String)> {
+        fixtures
+            .iter()
+            .filter_map(|(module, name)| {
+                let fixture = graph.modules[*module].pytest.fixtures.get(name)?;
+                Some((*module, fixture.function.clone()))
+            })
             .collect()
     };
     for &module in chain.iter().skip(from) {
-        let fixtures = fixtures_of(module);
-        if !fixtures.is_empty() {
-            return fixtures;
+        if let Some(fixtures) = index
+            .visible
+            .get(module)
+            .and_then(|visible| visible.get(name))
+        {
+            return functions(fixtures);
         }
     }
-    chain
+    let plugins: Vec<_> = chain
         .iter()
         .flat_map(|&module| {
             let member = graph.modules[module].member;
@@ -500,8 +835,21 @@ pub(super) fn fixture_definitions(
                 .iter()
                 .flat_map(move |plugin| graph.candidates(plugin, member))
         })
-        .flat_map(fixtures_of)
-        .collect()
+        .filter_map(|plugin| index.visible.get(plugin)?.get(name))
+        .flat_map(|fixtures| functions(fixtures))
+        .collect();
+    if !plugins.is_empty() {
+        return plugins;
+    }
+    let Some(&module) = chain.first() else {
+        return Vec::new();
+    };
+    let anywhere: Vec<_> = index
+        .anywhere(graph, module, name)
+        .into_iter()
+        .map(|module| (module, name.to_string()))
+        .collect();
+    functions(&anywhere)
 }
 
 /// Names pytest looks up in test modules and `conftest.py` files without them being referenced.
@@ -532,6 +880,7 @@ struct TestNode {
 /// graph, returning the tests.
 fn add_tests(graph_mut: &mut Graph) -> Vec<TestNode> {
     graph_mut.add_import_edges();
+    graph_mut.fixture_index = FixtureIndex::build(graph_mut);
     let mut edges: Vec<(NodeKey, Target)> = Vec::new();
 
     let graph = &*graph_mut;
@@ -543,12 +892,16 @@ fn add_tests(graph_mut: &mut Graph) -> Vec<TestNode> {
         // elsewhere depend on where the test requesting them is, and are added per test.
         for (name, fixture) in &info.fixtures {
             for requested in &fixture.requested {
-                if requested != name && graph.bound[module].contains(requested) {
-                    edges.push((
-                        NodeKey::Symbol(module, name.clone()),
-                        Target::Node(NodeKey::Symbol(module, requested.clone())),
-                    ));
-                }
+                let function = match info.fixtures.get(requested) {
+                    _ if requested == name => continue,
+                    Some(requested) => &requested.function,
+                    None if graph.bound[module].contains(requested) => requested,
+                    None => continue,
+                };
+                edges.push((
+                    NodeKey::Symbol(module, fixture.function.clone()),
+                    Target::Node(NodeKey::Symbol(module, function.clone())),
+                ));
             }
         }
         for plugin in &info.plugins {
@@ -709,7 +1062,7 @@ impl Workspace {
             while let Some(dependency) = taint.via[node]
                 && !is_changed
             {
-                trace.extend(graph.describe(dependency));
+                trace.push(graph.explain(dependency));
                 node = dependency;
             }
             affected.push(AffectedTest {
@@ -781,11 +1134,11 @@ mod tests {
     use ruff_python_ast::PySourceType;
     use ruff_python_parser::parse_unchecked_source;
 
-    use super::PytestInfo;
+    use super::{Collection, PytestInfo};
 
     fn collect(source: &str) -> PytestInfo {
         let parsed = parse_unchecked_source(source, PySourceType::Python);
-        PytestInfo::collect(&parsed.syntax().body, true)
+        PytestInfo::collect(&parsed.syntax().body, Some(&Collection::default()))
     }
 
     /// The collected tests and the fixtures each requests.
@@ -937,18 +1290,78 @@ if True:
     }
 
     #[test]
+    fn reads_collection_settings() {
+        let settings = super::Settings::from_pyproject(
+            r#"
+[tool.pytest.ini_options]
+python_files = ["*/*/*_tests/*.py", "check_*.py"]
+python_functions = "check_* test"
+"#,
+        )
+        .unwrap();
+        assert_eq!(settings.files.unwrap(), ["*/*/*_tests/*.py", "check_*.py"]);
+        assert_eq!(settings.functions.unwrap(), ["check_*", "test"]);
+        assert_eq!(settings.classes, None);
+        assert!(super::Settings::from_pyproject("[project]\nname = 'x'\n").is_none());
+
+        let values = super::ini_section(
+            "[tool:other]\npython_files = no\n\n[pytest]\n# comment\npython_files =\n    test_*.py\n    *_spec.py\naddopts = -q\n[next]\npython_classes = No\n",
+            "pytest",
+        )
+        .unwrap();
+        assert_eq!(values["python_files"], " test_*.py *_spec.py");
+        assert_eq!(values["addopts"], "-q");
+        assert!(!values.contains_key("python_classes"));
+    }
+
+    #[test]
+    fn matches_collection_settings() {
+        let tests = Collection {
+            files: vec!["*/*/*_tests/*.py".into(), "check_*.py".into()],
+            classes: vec!["Test".into(), "*Suite".into()],
+            functions: vec!["test".into(), "check_*".into()],
+        };
+        // Patterns with a directory match the end of the path, others the name of the file.
+        assert!(tests.is_test_file("/repo/apps/api/api_tests/workspace.py".as_ref()));
+        assert!(tests.is_test_file("/repo/apps/api/api_tests/auth/login.py".as_ref()));
+        assert!(tests.is_test_file("/repo/anywhere/check_it.py".as_ref()));
+        assert!(!tests.is_test_file("/repo/apps/api/src/workspace.py".as_ref()));
+        assert!(!tests.is_test_file("/repo/apps/api/test_workspace.py".as_ref()));
+        assert!(Collection::matches_name(&tests.classes, "TestOrders"));
+        assert!(Collection::matches_name(&tests.classes, "OrderSuite"));
+        assert!(!Collection::matches_name(&tests.classes, "Orders"));
+        assert!(Collection::matches_name(&tests.functions, "check_order"));
+        assert!(!Collection::matches_name(&tests.functions, "order_check"));
+    }
+
+    #[test]
+    fn collects_fixtures_with_another_name_than_their_function() {
+        let info = collect(
+            r#"
+import pytest
+
+@pytest.fixture(name="client")
+def signed_in(base_client): ...
+"#,
+        );
+        assert!(info.is_fixture_of("client", "signed_in"));
+        assert!(!info.is_fixture_of("signed_in", "signed_in"));
+    }
+
+    #[test]
     fn only_collects_tests_from_test_files() {
         let parsed = parse_unchecked_source(
             "import pytest\n\n@pytest.fixture\ndef db(): ...\n\ndef test_x(db): ...\n",
             PySourceType::Python,
         );
-        let info = PytestInfo::collect(&parsed.syntax().body, false);
+        let info = PytestInfo::collect(&parsed.syntax().body, None);
         assert!(info.items.is_empty());
         assert!(info.fixtures.contains_key("db"));
-        assert!(super::is_test_file("tests/test_a.py".as_ref()));
-        assert!(super::is_test_file("tests/a_test.py".as_ref()));
-        assert!(!super::is_test_file("tests/conftest.py".as_ref()));
-        assert!(!super::is_test_file("tests/testing.py".as_ref()));
-        assert!(!super::is_test_file("tests/test_a.pyi".as_ref()));
+        let tests = Collection::default();
+        assert!(tests.is_test_file("/tests/test_a.py".as_ref()));
+        assert!(tests.is_test_file("/tests/a_test.py".as_ref()));
+        assert!(!tests.is_test_file("/tests/conftest.py".as_ref()));
+        assert!(!tests.is_test_file("/tests/testing.py".as_ref()));
+        assert!(!tests.is_test_file("/tests/test_a.pyi".as_ref()));
     }
 }

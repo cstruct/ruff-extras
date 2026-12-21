@@ -271,6 +271,35 @@ impl Workspace {
         &self,
         changed_files: impl IntoIterator<Item = P>,
     ) -> AffectedPackages {
+        self.affected_in(changed_files, &[])
+    }
+
+    /// Like [`Workspace::affected`], only listing the packages with files in `paths`, which
+    /// are absolute paths of files and directories: the packages inside a directory, and the
+    /// package a file or directory belongs to. All packages are listed when `paths` is empty.
+    pub fn affected_in<P: AsRef<Path>>(
+        &self,
+        changed_files: impl IntoIterator<Item = P>,
+        paths: &[PathBuf],
+    ) -> AffectedPackages {
+        let mut affected = self.affected_packages(changed_files);
+        if !paths.is_empty() {
+            let owners: Vec<_> = paths.iter().map(|path| self.owner(path)).collect();
+            affected.packages.retain(|package| {
+                is_in_paths(&package.path, paths)
+                    || owners
+                        .iter()
+                        .flatten()
+                        .any(|&owner| self.members[owner].path == package.path)
+            });
+        }
+        affected
+    }
+
+    fn affected_packages<P: AsRef<Path>>(
+        &self,
+        changed_files: impl IntoIterator<Item = P>,
+    ) -> AffectedPackages {
         let index_by_name: BTreeMap<String, usize> = self
             .members
             .iter()
@@ -352,6 +381,11 @@ fn expand_globs(root: &Path, patterns: &[String]) -> Result<BTreeSet<PathBuf>> {
         }
     }
     Ok(paths)
+}
+
+/// Whether `path` is one of `paths` or inside one of them, or `paths` is empty.
+fn is_in_paths(path: &Path, paths: &[PathBuf]) -> bool {
+    paths.is_empty() || paths.iter().any(|selected| path.starts_with(selected))
 }
 
 /// The distribution name at the start of a PEP 508 requirement, e.g. `foo` in `foo[bar]>=1`.

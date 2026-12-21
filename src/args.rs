@@ -76,6 +76,15 @@ pub(crate) enum AffectedTestsOutputFormat {
 
 #[derive(Debug, Parser)]
 pub(crate) struct AffectedCommand {
+    /// Only list the packages affected through these files or directories [default: all
+    /// packages].
+    ///
+    /// When following dependencies, these are the packages inside a directory and the package
+    /// a file or directory belongs to. With `--trace imports`, a package is only affected by
+    /// what its code in these paths reaches, and by changes to its files in them.
+    #[arg(value_name = "PATH")]
+    pub(crate) paths: Vec<std::path::PathBuf>,
+
     /// Read the diff from a file instead of stdin (`-` reads from stdin).
     ///
     /// Accepts unified diffs, such as the output of `git diff`, and lists of paths, such as the
@@ -432,6 +441,24 @@ mod tests {
                 .chain(arguments);
             assert!(Cli::try_parse_from(arguments).is_err());
         }
+    }
+
+    #[test]
+    fn affected_reads_paths() {
+        let cli = Cli::try_parse_from([
+            "ruff-extras",
+            "affected",
+            "--trace",
+            "imports",
+            "apps/api/",
+            "packages/core/src/core/math.py",
+        ])
+        .unwrap();
+        let Command::Affected(affected) = cli.command else {
+            panic!("expected affected command");
+        };
+        assert_eq!(affected.trace, super::AffectedTrace::Imports);
+        assert_eq!(affected.paths.len(), 2);
     }
 
     #[test]

@@ -20,8 +20,8 @@ use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::fastapi::{self, ApiInfo};
-use super::pytest::{self, PytestInfo};
-use super::{AffectedPackage, AffectedPackages, ChangedFile, FileChanges, Workspace};
+use super::pytest::{self, Collection, FixtureIndex, PytestInfo};
+use super::{AffectedPackage, AffectedPackages, ChangedFile, FileChanges, Workspace, is_in_paths};
 
 pub(super) type ModuleId = usize;
 pub(super) type NodeId = usize;
@@ -43,6 +43,15 @@ pub(super) enum NodeKey {
     TestSetup(ModuleId),
     /// The handlers of all API routes, for requests that cannot be matched to a route.
     AllRoutes,
+    /// The handlers of all routes of an application, for such requests of a client that is
+    /// known to send its requests to the application.
+    AppRoutes(ModuleId, String),
+    /// The handlers of the routes whose application is not known, for such requests of a
+    /// client that sends its requests to an application created where the client is.
+    UnknownAppRoutes,
+    /// A method of a client class, as `Class.method`, which the code calling the method on
+    /// a client depends on.
+    ClientMethod(ModuleId, String),
     /// What any API request may run besides the handler of its route, such as middleware.
     ApiHooks,
     /// The `dependencies` of a router, which are followed from the routes beneath it.
@@ -266,9 +275,9 @@ fn target_names(target: &Expr, names: &mut Vec<String>) {
 struct UnitExtractor<'a> {
     module: &'a str,
     is_package: bool,
-    /// Whether pytest collects tests from the module, which splits its test classes into a
-    /// symbol per test.
-    is_test_file: bool,
+    /// What pytest collects as tests from the module, which splits its test classes into a
+    /// symbol per test, or `None` when it does not collect any.
+    tests: Option<&'a Collection>,
     source: &'a str,
     line_index: LineIndex,
     units: Vec<Unit>,
@@ -278,14 +287,14 @@ impl<'a> UnitExtractor<'a> {
     fn extract(
         module: &'a str,
         is_package: bool,
-        is_test_file: bool,
+        tests: Option<&'a Collection>,
         source: &'a str,
         body: &[Stmt],
     ) -> Vec<Unit> {
         let mut extractor = Self {
             module,
             is_package,
-            is_test_file,
+            tests,
             source,
             line_index: LineIndex::from_source_text(source),
             units: Vec::new(),
@@ -391,7 +400,7 @@ impl<'a> UnitExtractor<'a> {
     /// The class binds two symbols: `name`, which depends on everything in the class, and the
     /// class scope, which covers the code shared by its tests (decorators, bases and all
     /// statements that are not tests).
-    fn collect_test_class(&mut self, class: &StmtClassDef, name: String) {
+    fn collect_test_class(&mut self, class: &StmtClassDef, name: String, tests: &Collection) {
         let mut shared = self.collector();
         for decorator in &class.decorator_list {
             shared.visit_decorator(decorator);
@@ -402,15 +411,15 @@ impl<'a> UnitExtractor<'a> {
         let mut class_dependencies = Vec::new();
         for stmt in &class.body {
             match stmt {
-                Stmt::FunctionDef(function) if pytest::is_test_function(function) => {
+                Stmt::FunctionDef(function) if tests.is_test_function(function) => {
                     let test = format!("{name}::{}", function.name.id);
                     let dependencies = self.stmt_dependencies(stmt);
                     self.push(stmt.range(), vec![(test.clone(), dependencies)], Vec::new());
                     class_dependencies.push(Dependency::Name(test));
                 }
-                Stmt::ClassDef(nested) if pytest::is_test_class(nested) => {
+                Stmt::ClassDef(nested) if tests.is_test_class(nested) => {
                     let nested_name = format!("{name}::{}", nested.name.id);
-                    self.collect_test_class(nested, nested_name.clone());
+                    self.collect_test_class(nested, nested_name.clone(), tests);
                     class_dependencies.push(Dependency::Name(nested_name));
                 }
                 _ => shared.visit_stmt(stmt),
@@ -438,8 +447,10 @@ impl<'a> UnitExtractor<'a> {
                     Vec::new(),
                 );
             }
-            Stmt::ClassDef(class) if self.is_test_file && pytest::is_test_class(class) => {
-                self.collect_test_class(class, class.name.id.to_string());
+            Stmt::ClassDef(class) if self.tests.is_some_and(|tests| tests.is_test_class(class)) => {
+                if let Some(tests) = self.tests {
+                    self.collect_test_class(class, class.name.id.to_string(), tests);
+                }
             }
             Stmt::ClassDef(class) => {
                 let dependencies = self.stmt_dependencies(stmt);
@@ -683,6 +694,10 @@ pub(super) struct Graph<'a> {
     keys: Vec<NodeKey>,
     /// `dependencies[node]` lists the nodes `node` depends on.
     dependencies: Vec<Vec<NodeId>>,
+    /// What pytest collects as tests from the files of each workspace member.
+    collections: Vec<Collection>,
+    /// Where fixtures are found by name. Empty until tests are added to the graph.
+    pub(super) fixture_index: FixtureIndex,
 }
 
 /// The nodes reached by a change.
@@ -707,6 +722,12 @@ impl<'a> Graph<'a> {
             ids: HashMap::new(),
             keys: Vec::new(),
             dependencies: Vec::new(),
+            collections: workspace
+                .members
+                .iter()
+                .map(|member| Collection::discover(&member.path, &workspace.root))
+                .collect(),
+            fixture_index: FixtureIndex::default(),
         };
 
         for (member_index, member) in workspace.members.iter().enumerate() {
@@ -735,6 +756,13 @@ impl<'a> Graph<'a> {
         graph
     }
 
+    /// What pytest collects as tests from `path`, a file of `member`, or `None` when it does
+    /// not collect any.
+    fn tests(&self, member: usize, path: &Path) -> Option<Collection> {
+        let collection = &self.collections[member];
+        collection.is_test_file(path).then(|| collection.clone())
+    }
+
     fn add_module(&mut self, member: usize, path: &Path) {
         if self.modules_by_path.contains_key(path) {
             return;
@@ -743,15 +771,16 @@ impl<'a> Graph<'a> {
         else {
             return;
         };
-        let is_test_file = pytest::is_test_file(path);
+        let tests = self.tests(member, path);
+        let tests = tests.as_ref();
         let (units, pytest, api) = std::fs::read_to_string(path)
             .map(|source| {
                 let parsed = parse_unchecked_source(&source, PySourceType::from(path));
                 let body = &parsed.syntax().body;
                 (
-                    UnitExtractor::extract(&name, is_package, is_test_file, &source, body),
-                    PytestInfo::collect(body, is_test_file),
-                    ApiInfo::collect(body, is_test_file, &source),
+                    UnitExtractor::extract(&name, is_package, tests, &source, body),
+                    PytestInfo::collect(body, tests),
+                    ApiInfo::collect(body, tests, &source),
                 )
             })
             .unwrap_or_default();
@@ -1096,6 +1125,34 @@ impl<'a> Graph<'a> {
         }
     }
 
+    /// The names `module` binds with `from ... import name` statements.
+    pub(super) fn imported_names(&self, module: ModuleId) -> impl Iterator<Item = &String> {
+        self.from_imports[module].keys()
+    }
+
+    /// Where the name imported by `from <level><from> import <name>` in `module` may be
+    /// defined, following imports and re-exports within the workspace.
+    pub(super) fn imported(
+        &self,
+        module: ModuleId,
+        level: u32,
+        from: Option<&str>,
+        name: &str,
+    ) -> Vec<(ModuleId, String)> {
+        let importer = &self.modules[module];
+        let Some(from) = resolve_from_module(&importer.name, importer.is_package, level, from)
+        else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for target in self.candidates(&from, importer.member) {
+            self.collect_definitions(target, name, &mut HashSet::new(), &mut found);
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
     /// The dotted names `name.path` of `module` may have outside of the workspace, such as
     /// `httpx.Client`, following imports and re-exports.
     pub(super) fn qualified_names(
@@ -1265,13 +1322,14 @@ impl<'a> Graph<'a> {
                 continue;
             }
             // Whole statements were removed; find out which names they bound.
+            let tests = self.tests(self.modules[module].member, path);
             let name = &self.modules[module].name;
             let is_package = self.modules[module].is_package;
             let parsed = parse_unchecked_source(&removal.text, PySourceType::from(path));
             removed_units.extend(UnitExtractor::extract(
                 name,
                 is_package,
-                pytest::is_test_file(path),
+                tests.as_ref(),
                 &removal.text,
                 &parsed.syntax().body,
             ));
@@ -1295,16 +1353,22 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn member_of(&self, node: NodeId) -> Option<usize> {
+    /// The module a node is part of.
+    fn module_of(&self, node: NodeId) -> Option<ModuleId> {
         match &self.keys[node] {
             NodeKey::Symbol(module, _)
             | NodeKey::Body(module)
             | NodeKey::Whole(module)
             | NodeKey::Import(module)
             | NodeKey::TestSetup(module)
+            | NodeKey::AppRoutes(module, _)
+            | NodeKey::ClientMethod(module, _)
             | NodeKey::RouterDependencies(module, _)
-            | NodeKey::IncludeDependencies(module, _) => Some(self.modules[*module].member),
-            NodeKey::AllRoutes | NodeKey::ApiHooks | NodeKey::RouteTable => None,
+            | NodeKey::IncludeDependencies(module, _) => Some(*module),
+            NodeKey::AllRoutes
+            | NodeKey::UnknownAppRoutes
+            | NodeKey::ApiHooks
+            | NodeKey::RouteTable => None,
         }
     }
 
@@ -1316,10 +1380,39 @@ impl<'a> Graph<'a> {
             | NodeKey::Import(_)
             | NodeKey::TestSetup(_)
             | NodeKey::AllRoutes
+            | NodeKey::UnknownAppRoutes
+            | NodeKey::AppRoutes(..)
+            | NodeKey::ClientMethod(..)
             | NodeKey::ApiHooks
             | NodeKey::RouterDependencies(..)
             | NodeKey::IncludeDependencies(..)
             | NodeKey::RouteTable => None,
+        }
+    }
+
+    /// A description of a node for explaining how something is affected. Unlike
+    /// [`Graph::describe`], this covers the nodes that stand for more than one symbol.
+    pub(super) fn explain(&self, node: NodeId) -> String {
+        let module = |module: &ModuleId| self.modules[*module].name.as_str();
+        match &self.keys[node] {
+            NodeKey::Symbol(..) | NodeKey::Body(_) => self.describe(node).unwrap_or_default(),
+            NodeKey::Whole(id) => format!("<everything in {}>", module(id)),
+            NodeKey::Import(id) => format!("<importing {}>", module(id)),
+            NodeKey::TestSetup(id) => format!("<setup of tests in {}>", module(id)),
+            NodeKey::AllRoutes => "<all routes>".to_string(),
+            NodeKey::UnknownAppRoutes => {
+                "<all routes of applications that are not known>".to_string()
+            }
+            NodeKey::AppRoutes(id, name) => format!("<all routes of {}:{name}>", module(id)),
+            NodeKey::ClientMethod(id, method) => format!("{}:{method}", module(id)),
+            NodeKey::ApiHooks => "<middleware and event handlers>".to_string(),
+            NodeKey::RouterDependencies(id, name) => {
+                format!("<dependencies of {}:{name}>", module(id))
+            }
+            NodeKey::IncludeDependencies(id, _) => {
+                format!("<dependencies of a router included in {}>", module(id))
+            }
+            NodeKey::RouteTable => "<routes modified or removed>".to_string(),
         }
     }
 
@@ -1361,6 +1454,19 @@ impl Workspace {
     /// A package is affected when one of its files changed, or when its code references a
     /// changed symbol, directly or through other symbols in the workspace.
     pub fn affected_by_imports(&self, changed_files: &[ChangedFile]) -> AffectedPackages {
+        self.affected_by_imports_in(changed_files, &[])
+    }
+
+    /// Like [`Workspace::affected_by_imports`], only looking at the files in `paths`, which
+    /// are absolute paths of files and directories: a package is affected when one of its
+    /// files in `paths` changed, or when its code in `paths` references a changed symbol. All
+    /// files are looked at when `paths` is empty.
+    pub fn affected_by_imports_in(
+        &self,
+        changed_files: &[ChangedFile],
+        paths: &[PathBuf],
+    ) -> AffectedPackages {
+        let is_selected = |path: &Path| is_in_paths(path, paths);
         let mut graph = Graph::new(self, changed_files);
 
         let mut changed_members = vec![false; self.members.len()];
@@ -1368,7 +1474,7 @@ impl Workspace {
         let mut seeds = Vec::new();
         for file in changed_files {
             match self.owner(&file.path) {
-                Some(member) => changed_members[member] = true,
+                Some(member) => changed_members[member] |= is_selected(&file.path),
                 None => {
                     unowned_files.insert(file.path.clone());
                 }
@@ -1381,17 +1487,23 @@ impl Workspace {
         let mut affected = changed_members.clone();
         let mut affected_by = vec![BTreeSet::new(); self.members.len()];
         for (node, dependencies) in graph.dependencies.iter().enumerate() {
-            let Some(member) = graph.member_of(node) else {
+            let Some(module) = graph.module_of(node) else {
                 continue;
             };
+            let module = &graph.modules[module];
+            if !is_selected(&module.path) {
+                continue;
+            }
+            let member = module.member;
             if tainted[node] {
                 affected[member] = true;
             }
             for &dependency in dependencies {
                 if tainted[dependency]
-                    && let Some(dependency_member) = graph.member_of(dependency)
-                    && dependency_member != member
+                    && let Some(dependency_module) = graph.module_of(dependency)
+                    && graph.modules[dependency_module].member != member
                 {
+                    let dependency_member = graph.modules[dependency_module].member;
                     affected_by[member].insert(self.members[dependency_member].name.clone());
                 }
             }

@@ -267,3 +267,100 @@ diff --git a/tests/uv_workspace/packages/core/src/core/text.py b/tests/uv_worksp
         .collect();
     assert_eq!(names, ["core", "worker"]);
 }
+
+fn absolute(paths: &[&str]) -> Vec<PathBuf> {
+    let root = workspace_path();
+    paths.iter().map(|path| root.join(path)).collect()
+}
+
+#[test]
+fn dependencies_can_be_limited_to_paths() {
+    let root = workspace_path();
+    let workspace = Workspace::discover(&root).unwrap();
+    let changed = [root.join("packages/core/src/core/__init__.py")];
+    let affected_in = |paths: &[&str]| workspace.affected_in(&changed, &absolute(paths));
+
+    assert_eq!(
+        names(&affected_in(&[])),
+        ["Utils_Lib", "api", "cli", "core", "worker"]
+    );
+    // The packages inside a directory.
+    assert_eq!(names(&affected_in(&["apps"])), ["api", "cli", "worker"]);
+    // `core-contrib` is inside the directory too, but does not depend on `core`.
+    assert_eq!(names(&affected_in(&["packages/core"])), ["core"]);
+    assert!(affected_in(&["packages/core/contrib"]).packages.is_empty());
+    // The package a file or directory belongs to.
+    assert_eq!(names(&affected_in(&["apps/worker/src"])), ["worker"]);
+    assert_eq!(
+        names(&affected_in(&["apps/api/pyproject.toml", "packages/utils"])),
+        ["Utils_Lib", "api"]
+    );
+}
+
+#[test]
+fn imports_can_be_limited_to_paths() {
+    let root = workspace_path();
+    let workspace = Workspace::discover(&root).unwrap();
+    // `_check` is only used by `add`, which `utils_lib.total` calls, which `api` and `cli` use.
+    let changed = [ChangedFile {
+        path: root.join(CORE_MATH),
+        changes: added(&[2]),
+    }];
+    let affected_in = |paths: &[&str]| workspace.affected_by_imports_in(&changed, &absolute(paths));
+
+    assert_eq!(
+        names(&affected_in(&[])),
+        ["Utils_Lib", "api", "cli", "core"]
+    );
+    assert_eq!(names(&affected_in(&["apps"])), ["api", "cli"]);
+    assert_eq!(names(&affected_in(&["apps/api"])), ["api"]);
+    assert_eq!(
+        names(&affected_in(&["apps/api", "packages/utils"])),
+        ["Utils_Lib", "api"]
+    );
+    assert!(affected_in(&["apps/worker"]).packages.is_empty());
+
+    // Paths inside a package only look at that part of the package. `core/text.py` does not
+    // use `_check`, and the changed file is not in the path.
+    assert!(
+        affected_in(&["packages/core/src/core/text.py"])
+            .packages
+            .is_empty()
+    );
+    // `core/__init__.py` imports `add`, which uses `_check`.
+    let reexport = affected_in(&["packages/core/src/core/__init__.py"]);
+    assert_eq!(names(&reexport), ["core"]);
+    assert!(!reexport.packages[0].changed);
+    // The changed file itself.
+    let changed_file = affected_in(&[CORE_MATH]);
+    assert_eq!(names(&changed_file), ["core"]);
+    assert!(changed_file.packages[0].changed);
+}
+
+#[test]
+fn cli_limits_packages_to_paths() {
+    let diff = "\
+diff --git a/tests/uv_workspace/packages/core/src/core/text.py b/tests/uv_workspace/packages/core/src/core/text.py
+--- a/tests/uv_workspace/packages/core/src/core/text.py
++++ b/tests/uv_workspace/packages/core/src/core/text.py
+@@ -2 +2 @@ def shout(text):
+-    return text.upper()
++    return text.upper() + \"!\"
+";
+    let stdout = |arguments: &[&str]| {
+        let output = run_affected(arguments, diff);
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    // `shout` is used by `worker`, which declares a dependency on `core`.
+    assert_eq!(stdout(&["--trace", "imports"]), "core\nworker\n");
+    assert_eq!(stdout(&["--trace", "imports", "apps/"]), "worker\n");
+    assert_eq!(stdout(&["--trace", "imports", "apps/api/", "apps/cli"]), "");
+    // Following declared dependencies, every package depending on `core` is affected.
+    assert_eq!(stdout(&["apps/"]), "api\ncli\nworker\n");
+    assert_eq!(stdout(&["packages/core/src/core/math.py"]), "core\n");
+
+    let output = run_affected(&["no/such/path"], diff);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no/such/path"));
+}

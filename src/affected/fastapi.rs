@@ -16,7 +16,7 @@
 //! Whenever a request cannot be told, because the URL is computed or the client is handed to
 //! code that is not followed, the code depends on the handlers of all routes instead.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
@@ -28,6 +28,7 @@ use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::imports::{Graph, ModuleId, NodeKey, attribute_path};
+use super::pytest::Collection;
 use super::{ChangedFile, pytest};
 
 /// A dotted name, `name.a.b`, as the name and its attributes.
@@ -38,24 +39,14 @@ const ROUTE_METHODS: [&str; 8] = [
     "delete", "get", "head", "options", "patch", "post", "put", "trace",
 ];
 
+/// Whether `name` is a method of a client that sends a request.
+fn is_request_method(name: &str) -> bool {
+    ROUTE_METHODS.contains(&name)
+        || matches!(name, "request" | "send" | "stream" | "websocket_connect")
+}
+
 /// The decorators registering code that may run for any request.
 const HOOK_DECORATORS: [&str; 3] = ["exception_handler", "middleware", "on_event"];
-
-/// Whether a dotted name is an HTTP client class requests are followed from, besides their
-/// subclasses in the workspace: the clients of httpx, and the test clients built on them.
-fn is_client_class_name(qualified: &str) -> bool {
-    if matches!(
-        qualified,
-        "fastapi.testclient.TestClient" | "starlette.testclient.TestClient"
-    ) {
-        return true;
-    }
-    ["httpx.", "httpx2."]
-        .iter()
-        .filter_map(|package| qualified.strip_prefix(package))
-        .map(|class| class.strip_prefix("_client.").unwrap_or(class))
-        .any(|class| matches!(class, "AsyncClient" | "BaseClient" | "Client"))
-}
 
 /// Methods of clients that do not send a request. Other methods that are not known may be
 /// added by a subclass to send requests of its own.
@@ -85,6 +76,14 @@ enum Part {
     Literal(String),
     /// A name that may be a string constant of some module.
     Name(DottedName),
+    /// A parameter of the function the string is put together in.
+    Parameter(String),
+    /// The result of calling a function, which may return a string put together from its
+    /// arguments.
+    Call {
+        callee: DottedName,
+        arguments: Vec<(Slot, Vec<Part>)>,
+    },
     /// A value that is not known.
     Wildcard,
 }
@@ -107,6 +106,18 @@ struct Router {
     dependencies: Vec<DottedName>,
 }
 
+/// A name at the top level of a module assigned the result of a call, which is a router when
+/// the class called is one.
+#[derive(Debug)]
+struct RouterCandidate {
+    class: DottedName,
+    /// Whether the class is `FastAPI`, and otherwise `APIRouter`, by its name. `None` for
+    /// other classes, which may derive from those.
+    is_app: Option<bool>,
+    prefix: Vec<Part>,
+    dependencies: Vec<DottedName>,
+}
+
 /// The function handling the requests of a route.
 #[derive(Debug)]
 enum Handler {
@@ -121,8 +132,11 @@ struct Route {
     handler: Handler,
     /// The symbol of the module registering the route, or `None` for the body of the module.
     owner: Option<String>,
-    /// The router the route is registered with, unless it is a local variable.
+    /// The router the route is registered with, when it has a name.
     router: Option<DottedName>,
+    /// Whether the router is created in the function registering the route. Its routes are
+    /// served by an application that is only reached through that function.
+    is_local: bool,
     /// The HTTP methods of the route, or `None` when they are not literals.
     methods: Option<Vec<String>>,
     /// The path of the route within its router, or `None` when it is not a literal.
@@ -159,16 +173,36 @@ struct Source {
     /// Whether requests of a client created by the call are relative to the root of the
     /// application, which they are not when `base_url` has a path of its own.
     rooted: bool,
+    /// Whether the arguments show that the client sends its requests to an application in
+    /// the process instead of over the network: an `app` or `transport` argument, or a
+    /// `base_url` on a test host.
+    in_process: bool,
+    /// The application the client sends its requests to, when it is given by name.
+    app: Option<DottedName>,
+    /// The arguments that may be clients, which a function may return.
+    arguments: Vec<(Slot, ClientExpr)>,
+}
+
+/// An expression that may evaluate to a client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClientExpr {
+    Name(String),
+    /// A call of a function or class, or of a method of a name: `TestClient(app)` or
+    /// `client.with_token(token)`.
+    Call(Source),
+    /// A call of a method of what another expression evaluates to:
+    /// `create_client().with_token(token)`.
+    Method(Box<ClientExpr>, String),
 }
 
 /// The argument of a call a value is passed as.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Slot {
     Position(usize),
     Keyword(String),
 }
 
-/// A use of a name that may hold a client, other than sending a request with it.
+/// A use of an expression that may be a client, other than sending a request with it.
 #[derive(Debug)]
 enum Use {
     /// Passed to a call of `callee`.
@@ -177,16 +211,12 @@ enum Use {
     Escape,
 }
 
-#[derive(Debug)]
-enum Returned {
-    Name(String),
-    Call(Source),
-}
-
 /// `receiver.get(url)` and alike.
 #[derive(Debug)]
 struct Request {
-    receiver: String,
+    receiver: ClientExpr,
+    /// The method of the client that is called, like `get` or `request`.
+    attribute: String,
     /// The HTTP method, or `None` when it is not a literal.
     method: Option<String>,
     url: Url,
@@ -199,6 +229,8 @@ struct Scope {
     symbol: Option<String>,
     /// The name of the function, when it is defined at the top level of the module.
     function: Option<String>,
+    /// For methods: the class they belong to.
+    method_of: Option<Method>,
     /// Whether pytest fills in the parameters with fixtures.
     injected: bool,
     /// The parameters and the names in their annotations.
@@ -206,30 +238,66 @@ struct Scope {
     return_annotation: Vec<DottedName>,
     /// All names assigned in the scope, which hide the names of the module.
     locals: HashSet<String>,
-    /// Names assigned the result of a call.
-    sources: Vec<(String, Source)>,
-    /// Names assigned another name.
-    aliases: Vec<(String, String)>,
+    /// Names assigned an expression that may be a client.
+    sources: Vec<(String, ClientExpr)>,
     requests: Vec<Request>,
-    uses: Vec<(String, Use)>,
-    returns: Vec<Returned>,
-    /// Calls whose result is not assigned to a name.
-    unbound: Vec<Source>,
+    uses: Vec<(ClientExpr, Use)>,
+    /// Methods called on expressions that may be clients, other than to send a request.
+    method_calls: Vec<(ClientExpr, String)>,
+    returns: Vec<ClientExpr>,
+    /// Expressions that may be clients and are not assigned to a name.
+    unbound: Vec<ClientExpr>,
+    /// The names imported inside the function, as the level and module of the import and the
+    /// name imported.
+    imports: HashMap<String, (u32, Option<String>, String)>,
+    /// The strings returned by the function.
+    string_returns: Vec<Vec<Part>>,
+    /// Whether the function returns anything else.
+    returns_other: bool,
+}
+
+impl Scope {
+    /// The string the function returns, when that is all it returns.
+    fn string_return(&self) -> Option<&[Part]> {
+        match self.string_returns.as_slice() {
+            [returned] if !self.returns_other => Some(returned),
+            _ => None,
+        }
+    }
+}
+
+/// A method of a class at the top level of a module.
+#[derive(Debug)]
+struct Method {
+    class: String,
+    name: String,
+    /// The name of the first parameter, the instance the method is called on.
+    instance: String,
+}
+
+/// A class at the top level of a module.
+#[derive(Debug, Default)]
+struct Class {
+    bases: Vec<DottedName>,
+    /// Its methods and the names in their return annotations.
+    methods: Vec<(String, Vec<DottedName>)>,
+    /// Whether it is created with a parameter named `app`.
+    takes_app: bool,
 }
 
 /// The routes, routers and client usage of a module.
 #[derive(Debug, Default)]
 pub(super) struct ApiInfo {
-    /// Routers assigned to a name at the top level of the module.
-    routers: HashMap<String, Router>,
+    /// Names at the top level of the module that may be routers.
+    routers: HashMap<String, RouterCandidate>,
     routes: Vec<Route>,
     /// The symbols holding middleware, exception handlers and event handlers.
     hooks: Vec<String>,
     includes: Vec<Include>,
     /// String constants at the top level of the module.
     constants: HashMap<String, Vec<Part>>,
-    /// The bases of the classes at the top level of the module.
-    classes: HashMap<String, Vec<DottedName>>,
+    /// The classes at the top level of the module.
+    classes: HashMap<String, Class>,
     /// Names bound at the top level of the module that may hold a client.
     names: HashSet<String>,
     /// The scopes of the functions defined at the top level of the module.
@@ -253,6 +321,61 @@ fn strip_await(expr: &Expr) -> &Expr {
         Expr::Await(awaited) => &awaited.value,
         other => other,
     }
+}
+
+/// The names of the classes a function returns instances of by its return annotation, also
+/// through a generator or as an optional value: `TestClient` for `Iterator[TestClient]` and
+/// `TestClient | None`, but not for `tuple[TestClient, str]`.
+fn returned_class_names(annotation: Option<&Expr>) -> Vec<DottedName> {
+    fn collect(annotation: &Expr, names: &mut Vec<DottedName>) {
+        match annotation {
+            Expr::BinOp(union) if union.op == Operator::BitOr => {
+                collect(&union.left, names);
+                collect(&union.right, names);
+            }
+            Expr::Subscript(subscript) => {
+                let Some((name, path)) = attribute_path(&subscript.value) else {
+                    return;
+                };
+                let arguments = match &*subscript.slice {
+                    Expr::Tuple(tuple) => tuple.elts.as_slice(),
+                    argument => std::slice::from_ref(argument),
+                };
+                let yielded = match path.last().unwrap_or(&name).as_str() {
+                    "Annotated" | "AsyncGenerator" | "AsyncIterable" | "AsyncIterator"
+                    | "Awaitable" | "Generator" | "Iterable" | "Iterator" | "Optional" => {
+                        arguments.first()
+                    }
+                    "Coroutine" => arguments.last(),
+                    "Union" => {
+                        for argument in arguments {
+                            collect(argument, names);
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(yielded) = yielded {
+                    collect(yielded, names);
+                }
+            }
+            Expr::StringLiteral(string) => {
+                // A forward reference, which may be a union.
+                for class in string.value.to_str().split('|') {
+                    let mut segments = class.trim().split('.').map(str::to_string);
+                    if let Some(name) = segments.next() {
+                        names.push((name, segments.collect()));
+                    }
+                }
+            }
+            other => names.extend(attribute_path(other)),
+        }
+    }
+    let mut names = Vec::new();
+    if let Some(annotation) = annotation {
+        collect(annotation, &mut names);
+    }
+    names
 }
 
 /// The names in a type annotation, such as `TestClient` in `Iterator[TestClient]`.
@@ -280,13 +403,31 @@ fn annotation_names(annotation: Option<&Expr>) -> Vec<DottedName> {
     names.0
 }
 
-/// The pieces of a string expression. `locals` are the strings assigned to local names, and
-/// `hidden` the other local names, which are not constants of the module.
-fn string_parts(
-    expr: &Expr,
-    locals: &HashMap<String, Vec<Part>>,
-    hidden: &HashSet<String>,
-) -> Vec<Part> {
+/// The names a string expression may use.
+#[derive(Clone, Copy)]
+struct StringNames<'a> {
+    /// The strings assigned to local names.
+    strings: &'a HashMap<String, Vec<Part>>,
+    /// The parameters of the function the expression is in.
+    parameters: &'a HashSet<String>,
+    /// All local names, which are not constants of the module.
+    locals: &'a HashSet<String>,
+}
+
+/// The pieces of a string expression at the top level of a module.
+fn constant_parts(expr: &Expr) -> Vec<Part> {
+    string_parts(
+        expr,
+        StringNames {
+            strings: &HashMap::new(),
+            parameters: &HashSet::new(),
+            locals: &HashSet::new(),
+        },
+    )
+}
+
+/// The pieces of a string expression.
+fn string_parts(expr: &Expr, names: StringNames) -> Vec<Part> {
     match expr {
         Expr::StringLiteral(string) => vec![Part::Literal(string.value.to_str().to_string())],
         Expr::FString(fstring) => {
@@ -303,11 +444,7 @@ fn string_parts(
                                     parts.push(Part::Literal(literal.value.to_string()));
                                 }
                                 InterpolatedStringElement::Interpolation(interpolation) => {
-                                    parts.extend(string_parts(
-                                        &interpolation.expression,
-                                        locals,
-                                        hidden,
-                                    ));
+                                    parts.extend(string_parts(&interpolation.expression, names));
                                 }
                             }
                         }
@@ -317,24 +454,31 @@ fn string_parts(
             parts
         }
         Expr::BinOp(binary) if binary.op == Operator::Add => {
-            let mut parts = string_parts(&binary.left, locals, hidden);
-            parts.extend(string_parts(&binary.right, locals, hidden));
+            let mut parts = string_parts(&binary.left, names);
+            parts.extend(string_parts(&binary.right, names));
             parts
         }
-        Expr::Name(name) => match locals.get(name.id.as_str()) {
-            Some(parts) => parts.clone(),
-            None if hidden.contains(name.id.as_str()) => vec![Part::Wildcard],
-            None => vec![Part::Name((name.id.to_string(), Vec::new()))],
-        },
+        Expr::Await(awaited) => string_parts(&awaited.value, names),
+        Expr::Name(name) => {
+            let name = name.id.as_str();
+            match names.strings.get(name) {
+                Some(parts) => parts.clone(),
+                None if names.parameters.contains(name) => {
+                    vec![Part::Parameter(name.to_string())]
+                }
+                None if names.locals.contains(name) => vec![Part::Wildcard],
+                None => vec![Part::Name((name.to_string(), Vec::new()))],
+            }
+        }
         Expr::Attribute(_) => match attribute_path(expr) {
-            Some((name, _)) if hidden.contains(&name) => vec![Part::Wildcard],
+            Some((name, _)) if names.locals.contains(&name) => vec![Part::Wildcard],
             Some(name) => vec![Part::Name(name)],
             None => vec![Part::Wildcard],
         },
-        // `"/items/{}".format(item_id)`
         Expr::Call(call) => match &*call.func {
+            // `"/items/{}".format(item_id)`
             Expr::Attribute(attribute) if attribute.attr.as_str() == "format" => {
-                string_parts(&attribute.value, locals, hidden)
+                string_parts(&attribute.value, names)
                     .into_iter()
                     .flat_map(|part| match part {
                         Part::Literal(literal) => format_placeholders(&literal),
@@ -342,7 +486,29 @@ fn string_parts(
                     })
                     .collect()
             }
-            _ => vec![Part::Wildcard],
+            // A function that may put a string together from its arguments.
+            callee => match attribute_path(callee) {
+                Some(callee) if !names.locals.contains(&callee.0) => {
+                    let positional = call
+                        .arguments
+                        .args
+                        .iter()
+                        .enumerate()
+                        .map(|(position, argument)| (Slot::Position(position), argument));
+                    let keywords = call.arguments.keywords.iter().filter_map(|keyword| {
+                        let name = keyword.arg.as_ref()?.id.to_string();
+                        Some((Slot::Keyword(name), &keyword.value))
+                    });
+                    vec![Part::Call {
+                        callee,
+                        arguments: positional
+                            .chain(keywords)
+                            .map(|(slot, argument)| (slot, string_parts(argument, names)))
+                            .collect(),
+                    }]
+                }
+                _ => vec![Part::Wildcard],
+            },
         },
         _ => vec![Part::Wildcard],
     }
@@ -506,7 +672,16 @@ fn router_from_call(call: &ExprCall, hidden: &HashSet<String>) -> Option<Router>
         .arguments
         .find_keyword("prefix")
         .filter(|_| !is_app)
-        .map(|prefix| string_parts(&prefix.value, &HashMap::new(), hidden))
+        .map(|prefix| {
+            string_parts(
+                &prefix.value,
+                StringNames {
+                    strings: &HashMap::new(),
+                    parameters: &HashSet::new(),
+                    locals: hidden,
+                },
+            )
+        })
         .unwrap_or_default();
     Some(Router {
         is_app,
@@ -517,14 +692,76 @@ fn router_from_call(call: &ExprCall, hidden: &HashSet<String>) -> Option<Router>
     })
 }
 
+/// Whether a transport sends requests over the network, or answers them itself.
+fn is_network_transport(transport: &Expr) -> bool {
+    let Expr::Call(call) = transport else {
+        return false;
+    };
+    attribute_path(&call.func).is_some_and(|(name, path)| {
+        matches!(
+            path.last().unwrap_or(&name).as_str(),
+            "AsyncHTTPTransport" | "HTTPTransport" | "MockTransport"
+        )
+    })
+}
+
+/// The call `call` of `callee`, as something that may create a client.
+fn source(call: &ExprCall, callee: DottedName) -> Source {
+    let arguments = &call.arguments;
+    let app = arguments.find_keyword("app").map(|app| &app.value);
+    let transport = arguments
+        .find_keyword("transport")
+        .map(|transport| &transport.value);
+    let on_test_host = arguments
+        .find_keyword("base_url")
+        .and_then(|base_url| string_literal(&base_url.value))
+        .is_some_and(|url| {
+            let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+            let host = rest.split(['/', ':']).next().unwrap_or(rest);
+            TEST_HOSTS.contains(&host)
+        });
+    // The application is given as `app`, to the transport, or as the first argument.
+    let transport_app = match transport {
+        Some(Expr::Call(transport)) => transport.arguments.find_argument_value("app", 0),
+        _ => None,
+    };
+    Source {
+        callee,
+        rooted: is_rooted(arguments),
+        in_process: app.is_some()
+            || transport.is_some_and(|transport| !is_network_transport(transport))
+            || on_test_host,
+        app: app
+            .or(transport_app)
+            .or_else(|| arguments.find_positional(0))
+            .and_then(attribute_path),
+        arguments: Vec::new(),
+    }
+}
+
 /// Collects all names assigned in a function, including its parameters.
 #[derive(Default)]
 struct AssignedNames(HashSet<String>);
 
 impl<'ast> Visitor<'ast> for AssignedNames {
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
-        if let Stmt::FunctionDef(function) = stmt {
-            self.function(function);
+        match stmt {
+            Stmt::FunctionDef(function) => self.function(function),
+            Stmt::Import(import) => {
+                self.0.extend(import.names.iter().map(|alias| {
+                    let name = alias.asname.as_ref().unwrap_or(&alias.name).id.as_str();
+                    name.split('.').next().unwrap_or(name).to_string()
+                }));
+            }
+            Stmt::ImportFrom(import) => {
+                self.0.extend(
+                    import
+                        .names
+                        .iter()
+                        .map(|alias| alias.asname.as_ref().unwrap_or(&alias.name).id.to_string()),
+                );
+            }
+            _ => {}
         }
         visitor::walk_stmt(self, stmt);
     }
@@ -569,14 +806,38 @@ struct Scanner<'i> {
     /// Whether the scope is the body of a class, where assigned names become attributes that
     /// are not followed.
     is_class_body: bool,
+    /// The names of the parameters of the function.
+    parameters: HashSet<String>,
+    /// How many function definitions inside the scope the code being read is in.
+    depth: usize,
 }
 
 impl Scanner<'_> {
+    /// The pieces of a string expression of the scope.
+    fn string_parts(&self, expr: &Expr) -> Vec<Part> {
+        string_parts(
+            expr,
+            StringNames {
+                strings: &self.strings,
+                parameters: &self.parameters,
+                locals: &self.scope.locals,
+            },
+        )
+    }
+
     /// Whether `name` may hold a client: a local name that is a parameter or assigned
     /// something that may be one, or a name of the module.
     fn is_candidate(&self, name: &str) -> bool {
         self.candidates.contains(name)
             || (!self.scope.locals.contains(name) && self.info.names.contains(name))
+    }
+
+    /// Whether `name` is the instance a method is called on.
+    fn is_self(&self, name: &str) -> bool {
+        self.scope
+            .method_of
+            .as_ref()
+            .is_some_and(|method| method.instance == name)
     }
 
     fn is_module(&self) -> bool {
@@ -597,6 +858,15 @@ impl Scanner<'_> {
             let Expr::Attribute(attribute) = &*call.func else {
                 continue;
             };
+            let router = attribute_path(&attribute.value);
+            // The routes of a router created in this function are served by an application
+            // that is only reached through the function, which holds their handlers too.
+            if router
+                .as_ref()
+                .is_some_and(|(name, _)| self.scope.locals.contains(name))
+            {
+                continue;
+            }
             let kind = attribute.attr.as_str();
             if HOOK_DECORATORS.contains(&kind) {
                 self.info.hooks.push(symbol.clone());
@@ -611,13 +881,12 @@ impl Scanner<'_> {
             } else {
                 continue;
             };
-            let router = attribute_path(&attribute.value)
-                .filter(|(name, _)| !self.scope.locals.contains(name));
             self.info.registered.push(decorator.range());
             self.info.routes.push(Route {
                 handler: Handler::Symbol(symbol.clone()),
                 owner: Some(symbol.clone()),
                 router,
+                is_local: false,
                 methods,
                 path: call
                     .arguments
@@ -645,10 +914,13 @@ impl Scanner<'_> {
         } else {
             methods_argument(arguments)
         };
+        let router = attribute_path(&attribute.value);
         Some(Route {
             owner: self.scope.symbol.clone(),
-            router: attribute_path(&attribute.value)
-                .filter(|(name, _)| !self.scope.locals.contains(name)),
+            is_local: router
+                .as_ref()
+                .is_some_and(|(name, _)| self.scope.locals.contains(name)),
+            router,
             methods,
             path: arguments
                 .find_argument_value("path", 0)
@@ -661,19 +933,11 @@ impl Scanner<'_> {
         })
     }
 
-    /// The request sent by `call`, if it is a call like `client.get(url)`.
-    fn request(&self, call: &ExprCall) -> Option<Request> {
-        let Expr::Attribute(attribute) = &*call.func else {
-            return None;
-        };
-        let Expr::Name(receiver) = &*attribute.value else {
-            return None;
-        };
-        if !self.is_candidate(receiver.id.as_str()) {
-            return None;
-        }
+    /// The request sent by calling `method` of `receiver`, if it is a method like `get`.
+    fn request(&self, receiver: ClientExpr, method: &str, call: &ExprCall) -> Option<Request> {
         let arguments = &call.arguments;
-        let (method, url) = match attribute.attr.as_str() {
+        let attribute = method.to_string();
+        let (method, url) = match method {
             method if ROUTE_METHODS.contains(&method) => (
                 Some(method.to_uppercase()),
                 arguments.find_argument_value("url", 0),
@@ -685,7 +949,7 @@ impl Scanner<'_> {
                     .map(|method| method.to_uppercase()),
                 arguments.find_argument_value("url", 1),
             ),
-            "websocket_connect" => (
+            "websocket_connect" | "aconnect_ws" | "connect_ws" => (
                 Some("WEBSOCKET".to_string()),
                 arguments.find_argument_value("url", 0),
             ),
@@ -699,10 +963,11 @@ impl Scanner<'_> {
                     None => Url::Parts(vec![Part::Wildcard]),
                 }
             }
-            Some(url) => Url::Parts(string_parts(url, &self.strings, &self.scope.locals)),
+            Some(url) => Url::Parts(self.string_parts(url)),
         };
         Some(Request {
-            receiver: receiver.id.to_string(),
+            receiver,
+            attribute,
             method,
             url,
         })
@@ -728,7 +993,7 @@ impl Scanner<'_> {
             child: attribute_path(arguments.child)?,
             prefix: arguments
                 .prefix
-                .map(|prefix| string_parts(prefix, &self.strings, &self.scope.locals))
+                .map(|prefix| self.string_parts(prefix))
                 .unwrap_or_default(),
             dependencies: arguments
                 .dependencies
@@ -738,13 +1003,9 @@ impl Scanner<'_> {
         })
     }
 
-    /// Handle a call whose result is assigned to `bound`, returned, or neither.
-    fn call(&mut self, call: &ExprCall, bound: Option<&str>, returned: bool) {
-        if let Some(request) = self.request(call) {
-            self.scope.requests.push(request);
-            self.visit_arguments(&call.arguments);
-            return;
-        }
+    /// Handle a call, returning the expression it is when its result may be a client. What
+    /// becomes of the result is up to the caller.
+    fn call(&mut self, call: &ExprCall) -> Option<ClientExpr> {
         if let Some(include) = self.include(call) {
             self.info.registered.push(call.range());
             self.info.includes.push(include);
@@ -753,93 +1014,207 @@ impl Scanner<'_> {
             self.info.registered.push(call.range());
             self.info.routes.push(route);
         }
-        let Some(callee) = attribute_path(&call.func) else {
-            self.visit_expr(&call.func);
-            self.visit_arguments(&call.arguments);
-            return;
-        };
-        // A method of a client that is not known may send requests.
-        if let [method] = callee.1.as_slice()
-            && self.is_candidate(&callee.0)
-            && !QUIET_CLIENT_METHODS.contains(&method.as_str())
-        {
-            self.scope.uses.push((callee.0.clone(), Use::Escape));
+
+        // A function or class, or a method of a name: `function(...)`, `module.function(...)`
+        // or `client.method(...)`.
+        if let Some(callee) = attribute_path(&call.func) {
+            // `cast(Type, value)` is the value, and so is `await asyncio.wait_for(value, ...)`.
+            let transparent = match callee.1.last().unwrap_or(&callee.0).as_str() {
+                "cast" if callee.1.len() <= 1 => call.arguments.find_positional(1),
+                "wait_for" if callee.1.len() <= 1 => call.arguments.find_positional(0),
+                _ => None,
+            };
+            if let Some(value) = transparent {
+                return match strip_await(value) {
+                    Expr::Name(name) if self.is_candidate(name.id.as_str()) => {
+                        Some(ClientExpr::Name(name.id.to_string()))
+                    }
+                    Expr::Call(inner) => self.call(inner),
+                    other => {
+                        self.visit_expr(other);
+                        None
+                    }
+                };
+            }
+            if let Some(method) = callee.1.last() {
+                // A client kept in an attribute of a client stands for the client itself.
+                let on_name = callee.1.len() == 1 && self.is_candidate(&callee.0);
+                let on_attribute = callee.1.len() == 2 && self.is_self(&callee.0);
+                if on_name || on_attribute {
+                    let receiver = ClientExpr::Name(callee.0.clone());
+                    if let Some(request) = self.request(receiver.clone(), method, call) {
+                        self.scope.requests.push(request);
+                        self.visit_arguments(&call.arguments);
+                        return None;
+                    }
+                    if on_name {
+                        self.scope.method_calls.push((receiver, method.clone()));
+                    }
+                }
+            }
+            return Some(self.function_call(call, callee));
         }
+
+        // A method of what another expression evaluates to: `create().method(...)`.
+        let receiver = match &*call.func {
+            Expr::Attribute(attribute) => match strip_await(&attribute.value) {
+                Expr::Call(inner) => self.call(inner).map(|receiver| (receiver, &attribute.attr)),
+                other => {
+                    self.visit_expr(other);
+                    None
+                }
+            },
+            other => {
+                self.visit_expr(other);
+                None
+            }
+        };
+        let Some((receiver, method)) = receiver else {
+            self.visit_arguments(&call.arguments);
+            return None;
+        };
+        if let Some(request) = self.request(receiver.clone(), method.as_str(), call) {
+            self.scope.requests.push(request);
+            self.visit_arguments(&call.arguments);
+            return None;
+        }
+        self.scope
+            .method_calls
+            .push((receiver.clone(), method.id.to_string()));
+        self.visit_arguments(&call.arguments);
+        Some(ClientExpr::Method(
+            Box::new(receiver),
+            method.id.to_string(),
+        ))
+    }
+
+    /// Handle the arguments of a call of `callee`, returning the call as an expression.
+    fn function_call(&mut self, call: &ExprCall, callee: DottedName) -> ClientExpr {
         if callee.1.is_empty() && QUIET_FUNCTIONS.contains(&callee.0.as_str()) {
             for argument in &call.arguments.args {
                 if !matches!(argument, Expr::Name(_)) {
                     self.visit_expr(argument);
                 }
             }
-            return;
+            return ClientExpr::Call(source(call, callee));
         }
-        let source = Source {
-            callee: callee.clone(),
-            rooted: is_rooted(&call.arguments),
-        };
-        match bound.filter(|_| !self.is_class_body) {
-            Some(name) => {
-                if !self.is_module()
-                    && let Some(router) = router_from_call(call, &self.scope.locals)
-                {
-                    self.routers.insert(name.to_string(), router);
+        // `aconnect_ws(url, client)` of httpx-ws opens a WebSocket with the client.
+        if matches!(
+            callee.1.last().unwrap_or(&callee.0).as_str(),
+            "aconnect_ws" | "connect_ws"
+        ) && let Some(client) = call.arguments.find_argument_value("client", 1)
+        {
+            let receiver = match strip_await(client) {
+                Expr::Name(name) if self.is_candidate(name.id.as_str()) => {
+                    Some(ClientExpr::Name(name.id.to_string()))
                 }
-                self.candidates.insert(name.to_string());
-                self.scope.sources.push((name.to_string(), source));
-            }
-            None if returned => self.scope.returns.push(Returned::Call(source)),
-            None => {
-                if !self.scope.unbound.contains(&source) {
-                    self.scope.unbound.push(source);
-                }
+                Expr::Call(inner) => self.call(inner),
+                _ => None,
+            };
+            if let Some(receiver) = receiver {
+                let url = call.arguments.find_argument_value("url", 0);
+                self.scope.requests.push(Request {
+                    receiver,
+                    attribute: "websocket_connect".to_string(),
+                    method: Some("WEBSOCKET".to_string()),
+                    url: Url::Parts(url.map_or(vec![Part::Wildcard], |url| self.string_parts(url))),
+                });
+                return ClientExpr::Call(source(call, callee));
             }
         }
-
         // Clients passed to a function are followed into it.
+        let mut arguments = Vec::new();
         for (position, argument) in call.arguments.args.iter().enumerate() {
-            self.argument(argument, &callee, Slot::Position(position));
+            let slot = Slot::Position(position);
+            arguments.extend(
+                self.argument(argument, &callee, slot.clone())
+                    .map(|expr| (slot, expr)),
+            );
         }
         for keyword in &call.arguments.keywords {
             match &keyword.arg {
                 Some(name) => {
-                    self.argument(&keyword.value, &callee, Slot::Keyword(name.id.to_string()));
+                    let slot = Slot::Keyword(name.id.to_string());
+                    arguments.extend(
+                        self.argument(&keyword.value, &callee, slot.clone())
+                            .map(|expr| (slot, expr)),
+                    );
                 }
                 None => self.visit_expr(&keyword.value),
             }
         }
+        ClientExpr::Call(Source {
+            arguments,
+            ..source(call, callee)
+        })
     }
 
-    fn argument(&mut self, argument: &Expr, callee: &DottedName, slot: Slot) {
-        match argument {
+    /// Handle an argument of a call of `callee`, returning the expression it is when it may
+    /// be a client.
+    fn argument(&mut self, argument: &Expr, callee: &DottedName, slot: Slot) -> Option<ClientExpr> {
+        let expr = match strip_await(argument) {
             Expr::Name(name) if self.is_candidate(name.id.as_str()) => {
-                self.scope.uses.push((
-                    name.id.to_string(),
-                    Use::Argument {
-                        callee: callee.clone(),
-                        slot,
-                    },
-                ));
+                Some(ClientExpr::Name(name.id.to_string()))
             }
-            other => self.visit_expr(other),
+            Expr::Call(call) => self.call(call),
+            other => {
+                self.visit_expr(other);
+                None
+            }
+        }?;
+        let callee = callee.clone();
+        self.scope
+            .uses
+            .push((expr.clone(), Use::Argument { callee, slot }));
+        Some(expr)
+    }
+
+    /// Record an expression that may be a client and is not assigned to a name.
+    fn unbound(&mut self, expr: ClientExpr) {
+        if !self.scope.unbound.contains(&expr) {
+            self.scope.unbound.push(expr);
+        }
+    }
+
+    /// Record that `name` is assigned an expression that may be a client.
+    fn assign(&mut self, name: &str, expr: ClientExpr) {
+        if self.is_class_body {
+            self.unbound(expr);
+        } else {
+            self.candidates.insert(name.to_string());
+            self.scope.sources.push((name.to_string(), expr));
         }
     }
 
     /// Handle `name = value`.
     fn bind(&mut self, name: &str, value: &Expr) {
         match strip_await(value) {
-            Expr::Call(call) => self.call(call, Some(name), false),
+            Expr::Call(call) => {
+                if !self.is_module()
+                    && let Some(router) = router_from_call(call, &self.scope.locals)
+                {
+                    self.routers.insert(name.to_string(), router);
+                }
+                // The call may return a string.
+                let parts = if self.strings.contains_key(name) {
+                    vec![Part::Wildcard]
+                } else {
+                    self.string_parts(value)
+                };
+                if let Some(expr) = self.call(call) {
+                    self.assign(name, expr);
+                }
+                self.strings.insert(name.to_string(), parts);
+            }
             Expr::Name(other) if self.is_candidate(other.id.as_str()) => {
-                self.candidates.insert(name.to_string());
-                self.scope
-                    .aliases
-                    .push((name.to_string(), other.id.to_string()));
+                self.assign(name, ClientExpr::Name(other.id.to_string()));
             }
             value if is_string_expr(value) => {
                 let parts = if self.strings.contains_key(name) {
                     // Assigned more than once.
                     vec![Part::Wildcard]
                 } else {
-                    string_parts(value, &self.strings, &self.scope.locals)
+                    self.string_parts(value)
                 };
                 if self.is_module() {
                     self.info.constants.insert(name.to_string(), parts.clone());
@@ -850,13 +1225,31 @@ impl Scanner<'_> {
         }
     }
 
+    /// Handle `for name in (values...)`.
+    fn iterate(&mut self, name: &str, values: &[Expr]) {
+        for value in values {
+            match value {
+                Expr::Name(other) if self.is_candidate(other.id.as_str()) => {
+                    self.assign(name, ClientExpr::Name(other.id.to_string()));
+                }
+                other => self.visit_expr(other),
+            }
+        }
+    }
+
     /// Handle a value returned or yielded by the scope.
     fn returned(&mut self, value: &Expr) {
         match strip_await(value) {
             Expr::Name(name) if self.is_candidate(name.id.as_str()) => {
-                self.scope.returns.push(Returned::Name(name.id.to_string()));
+                self.scope
+                    .returns
+                    .push(ClientExpr::Name(name.id.to_string()));
             }
-            Expr::Call(call) => self.call(call, None, true),
+            Expr::Call(call) => {
+                if let Some(expr) = self.call(call) {
+                    self.scope.returns.push(expr);
+                }
+            }
             value => self.visit_expr(value),
         }
     }
@@ -867,7 +1260,41 @@ impl<'ast> Visitor<'ast> for Scanner<'_> {
         match stmt {
             Stmt::FunctionDef(function) => {
                 self.register(function);
+                self.depth += 1;
                 visitor::walk_stmt(self, stmt);
+                self.depth -= 1;
+            }
+            Stmt::ImportFrom(import) if !self.is_module() => {
+                for alias in &import.names {
+                    let bound = alias.asname.as_ref().unwrap_or(&alias.name).id.to_string();
+                    let module = import.module.as_ref().map(|module| module.id.to_string());
+                    let imported = (import.level, module, alias.name.id.to_string());
+                    self.scope.imports.insert(bound, imported);
+                }
+            }
+            // The result of a call that is not used is not handed to other code.
+            Stmt::Expr(statement) => match strip_await(&statement.value) {
+                Expr::Call(call) => {
+                    self.call(call);
+                }
+                value => self.visit_expr(value),
+            },
+            // `for session in (owner, viewer):` names each of the clients in turn.
+            Stmt::For(for_stmt) => {
+                match (&*for_stmt.target, &*for_stmt.iter) {
+                    (Expr::Name(target), Expr::Tuple(tuple)) => {
+                        self.iterate(target.id.as_str(), &tuple.elts);
+                    }
+                    (Expr::Name(target), Expr::List(list)) => {
+                        self.iterate(target.id.as_str(), &list.elts);
+                    }
+                    (target, iter) => {
+                        self.visit_expr(target);
+                        self.visit_expr(iter);
+                    }
+                }
+                self.visit_body(&for_stmt.body);
+                self.visit_body(&for_stmt.orelse);
             }
             Stmt::Assign(assign) => match assign.targets.as_slice() {
                 [Expr::Name(name)] => self.bind(name.id.as_str(), &assign.value),
@@ -883,25 +1310,34 @@ impl<'ast> Visitor<'ast> for Scanner<'_> {
                         Some(Expr::Name(name)) => Some(name.id.as_str()),
                         _ => None,
                     };
-                    match (strip_await(&item.context_expr), variable) {
-                        (Expr::Call(call), variable) => self.call(call, variable, false),
+                    match strip_await(&item.context_expr) {
+                        Expr::Call(call) => match (self.call(call), variable) {
+                            (Some(expr), Some(variable)) => self.assign(variable, expr),
+                            (Some(expr), None) => self.unbound(expr),
+                            (None, _) => {}
+                        },
                         // `with client:` runs the lifespan of the application, and
                         // `with client as other:` returns the client itself.
-                        (Expr::Name(name), variable) if self.is_candidate(name.id.as_str()) => {
+                        Expr::Name(name) if self.is_candidate(name.id.as_str()) => {
                             if let Some(variable) = variable {
-                                self.candidates.insert(variable.to_string());
-                                self.scope
-                                    .aliases
-                                    .push((variable.to_string(), name.id.to_string()));
+                                self.assign(variable, ClientExpr::Name(name.id.to_string()));
                             }
                         }
-                        (context, _) => self.visit_expr(context),
+                        context => self.visit_expr(context),
                     }
                 }
                 self.visit_body(&with.body);
             }
             Stmt::Return(statement) => {
                 if let Some(value) = &statement.value {
+                    if self.depth == 0 {
+                        if is_string_expr(value) {
+                            let parts = self.string_parts(value);
+                            self.scope.string_returns.push(parts);
+                        } else {
+                            self.scope.returns_other = true;
+                        }
+                    }
                     self.returned(value);
                 }
             }
@@ -911,7 +1347,11 @@ impl<'ast> Visitor<'ast> for Scanner<'_> {
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
         match expr {
-            Expr::Call(call) => self.call(call, None, false),
+            Expr::Call(call) => {
+                if let Some(expr) = self.call(call) {
+                    self.unbound(expr);
+                }
+            }
             Expr::Yield(statement) => {
                 if let Some(value) = &statement.value {
                     self.returned(value);
@@ -920,18 +1360,49 @@ impl<'ast> Visitor<'ast> for Scanner<'_> {
             Expr::Name(name)
                 if name.ctx == ExprContext::Load && self.is_candidate(name.id.as_str()) =>
             {
-                self.scope.uses.push((name.id.to_string(), Use::Escape));
+                self.scope
+                    .uses
+                    .push((ClientExpr::Name(name.id.to_string()), Use::Escape));
             }
-            // Reading an attribute of a client, like `client.headers`, does not hand the
-            // client itself to other code.
-            Expr::Attribute(_) if attribute_path(expr).is_some() => {}
+            // Reading an attribute, like `client.headers` or `client.with_token(token).token`,
+            // does not hand the client itself to other code. A method that sends requests
+            // does when it is not called, as in `send = {"get": client.get}`: whatever calls
+            // it may request anything.
+            Expr::Attribute(attribute) => {
+                let mut first = attribute;
+                let mut value = &*attribute.value;
+                while let Expr::Attribute(inner) = value {
+                    first = inner;
+                    value = &inner.value;
+                }
+                let sends = is_request_method(first.attr.as_str());
+                match strip_await(value) {
+                    Expr::Name(name) => {
+                        if sends && self.is_candidate(name.id.as_str()) {
+                            self.scope
+                                .uses
+                                .push((ClientExpr::Name(name.id.to_string()), Use::Escape));
+                        }
+                    }
+                    Expr::Call(call) => {
+                        if let Some(expr) = self.call(call)
+                            && sends
+                        {
+                            self.unbound(expr);
+                        }
+                    }
+                    other => self.visit_expr(other),
+                }
+            }
             _ => visitor::walk_expr(self, expr),
         }
     }
 }
 
 impl ApiInfo {
-    pub(super) fn collect(body: &[Stmt], is_test_file: bool, source: &str) -> Self {
+    /// Collect the routes and client usage of a module. `tests` is what pytest collects as
+    /// tests from the module, or `None` when it does not collect any.
+    pub(super) fn collect(body: &[Stmt], tests: Option<&Collection>, source: &str) -> Self {
         let mut info = Self::default();
         info.collect_names(body);
 
@@ -943,6 +1414,8 @@ impl ApiInfo {
             strings: HashMap::new(),
             routers: HashMap::new(),
             is_class_body: false,
+            parameters: HashSet::new(),
+            depth: 0,
         };
         let mut definitions = Vec::new();
         collect_loose(&mut module, body, &mut definitions);
@@ -954,17 +1427,16 @@ impl ApiInfo {
                 Stmt::FunctionDef(function) => {
                     let name = function.name.id.to_string();
                     let injected = pytest::is_fixture(function)
-                        || (is_test_file && pytest::is_test_function(function));
-                    let index = info.scan_function(function, name.clone(), injected);
+                        || tests.is_some_and(|tests| tests.is_test_function(function));
+                    let index = info.scan_function(function, name.clone(), injected, None);
                     info.functions.insert(name.clone(), index);
                     info.scopes[index].function = Some(name);
                 }
                 Stmt::ClassDef(class) => {
                     let name = class.name.id.to_string();
-                    if is_test_file && pytest::is_test_class(class) {
-                        info.scan_test_class(class, &name);
-                    } else {
-                        info.scan_class(class, &name, &name, false);
+                    match tests.filter(|tests| tests.is_test_class(class)) {
+                        Some(tests) => info.scan_test_class(class, &name, tests),
+                        None => info.scan_class(class, &name, &name, None),
                     }
                 }
                 _ => {}
@@ -1011,13 +1483,8 @@ impl ApiInfo {
                     self.collect_names(&while_stmt.orelse);
                 }
                 Stmt::ClassDef(class) => {
-                    let bases = class
-                        .arguments
-                        .iter()
-                        .flat_map(|arguments| &arguments.args)
-                        .filter_map(attribute_path)
-                        .collect();
-                    self.classes.insert(class.name.id.to_string(), bases);
+                    self.classes
+                        .insert(class.name.id.to_string(), collect_class(class));
                 }
                 Stmt::Import(import) => {
                     self.names.extend(import.names.iter().map(|alias| {
@@ -1063,33 +1530,70 @@ impl ApiInfo {
     fn collect_assignment(&mut self, name: &str, value: &Expr, range: TextRange) {
         if let Expr::Call(call) = value {
             self.names.insert(name.to_string());
-            if let Some(router) = router_from_call(call, &HashSet::new()) {
+            let Some(class) = attribute_path(&call.func) else {
+                return;
+            };
+            // Known by its name, or possibly a class deriving from a router or application.
+            let known = router_from_call(call, &HashSet::new());
+            let prefix = call.arguments.find_keyword("prefix");
+            if known.is_some() || prefix.is_some() {
                 self.registered.push(range);
-                self.routers.insert(name.to_string(), router);
             }
+            self.routers.insert(
+                name.to_string(),
+                match known {
+                    Some(router) => RouterCandidate {
+                        class,
+                        is_app: Some(router.is_app),
+                        prefix: router.prefix,
+                        dependencies: router.dependencies,
+                    },
+                    None => RouterCandidate {
+                        class,
+                        is_app: None,
+                        prefix: prefix
+                            .map(|prefix| constant_parts(&prefix.value))
+                            .unwrap_or_default(),
+                        dependencies: Vec::new(),
+                    },
+                },
+            );
         } else if matches!(value, Expr::Name(_)) {
             self.names.insert(name.to_string());
         }
     }
 
     /// Scan a function as a scope of its own, returning the index of the scope. `symbol` is
-    /// the symbol of the module the function is part of.
+    /// the symbol of the module the function is part of, and `class` the class at the top
+    /// level of the module it is a method of.
     fn scan_function(
         &mut self,
         function: &StmtFunctionDef,
         symbol: String,
         injected: bool,
+        class: Option<&str>,
     ) -> usize {
         let mut assigned = AssignedNames::default();
         assigned.function(function);
         assigned.visit_body(&function.body);
 
-        let parameters = &function.parameters;
-        let parameters: Vec<_> = parameters
+        let all_parameters = &function.parameters;
+        let instance = all_parameters
             .posonlyargs
             .iter()
-            .chain(&parameters.args)
-            .chain(&parameters.kwonlyargs)
+            .chain(&all_parameters.args)
+            .next()
+            .map(|parameter| parameter.parameter.name.id.to_string());
+        let method_of = class.zip(instance).map(|(class, instance)| Method {
+            class: class.to_string(),
+            name: function.name.id.to_string(),
+            instance,
+        });
+        let parameters: Vec<_> = all_parameters
+            .posonlyargs
+            .iter()
+            .chain(&all_parameters.args)
+            .chain(&all_parameters.kwonlyargs)
             .map(|parameter| &parameter.parameter)
             .filter(|parameter| !matches!(parameter.name.as_str(), "self" | "cls"))
             .map(|parameter| {
@@ -1100,12 +1604,18 @@ impl ApiInfo {
             })
             .collect();
         let mut scanner = Scanner {
-            candidates: parameters.iter().map(|(name, _)| name.clone()).collect(),
+            parameters: parameters.iter().map(|(name, _)| name.clone()).collect(),
+            candidates: parameters
+                .iter()
+                .map(|(name, _)| name.clone())
+                .chain(method_of.iter().map(|method| method.instance.clone()))
+                .collect(),
             scope: Scope {
                 symbol: Some(symbol),
+                method_of,
                 injected,
                 parameters,
-                return_annotation: annotation_names(function.returns.as_deref()),
+                return_annotation: returned_class_names(function.returns.as_deref()),
                 locals: assigned.0,
                 ..Scope::default()
             },
@@ -1113,6 +1623,7 @@ impl ApiInfo {
             strings: HashMap::new(),
             routers: HashMap::new(),
             is_class_body: false,
+            depth: 0,
         };
         scanner.register(function);
         for decorator in &function.decorator_list {
@@ -1125,8 +1636,15 @@ impl ApiInfo {
         self.scopes.len() - 1
     }
 
-    /// Scan the methods of a class, which are all part of `symbol`.
-    fn scan_class(&mut self, class: &StmtClassDef, symbol: &str, name: &str, is_test: bool) {
+    /// Scan the methods of a class, which are all part of `symbol`. `tests` is what pytest
+    /// collects as tests from the class, if it is a test class.
+    fn scan_class(
+        &mut self,
+        class: &StmtClassDef,
+        symbol: &str,
+        name: &str,
+        tests: Option<&Collection>,
+    ) {
         let mut loose = Scanner {
             scope: Scope {
                 symbol: Some(symbol.to_string()),
@@ -1137,6 +1655,8 @@ impl ApiInfo {
             strings: HashMap::new(),
             routers: HashMap::new(),
             is_class_body: true,
+            parameters: HashSet::new(),
+            depth: 0,
         };
         let mut definitions = Vec::new();
         for decorator in &class.decorator_list {
@@ -1148,17 +1668,23 @@ impl ApiInfo {
 
         for definition in definitions {
             match definition {
-                Stmt::FunctionDef(function) if is_test && pytest::is_test_function(function) => {
-                    self.scan_function(function, format!("{name}::{}", function.name.id), true);
+                Stmt::FunctionDef(function)
+                    if tests.is_some_and(|tests| tests.is_test_function(function)) =>
+                {
+                    let test = format!("{name}::{}", function.name.id);
+                    self.scan_function(function, test, true, Some(name));
                 }
                 Stmt::FunctionDef(function) => {
                     let injected = pytest::is_fixture(function);
-                    self.scan_function(function, symbol.to_string(), injected);
+                    self.scan_function(function, symbol.to_string(), injected, Some(name));
                 }
-                Stmt::ClassDef(nested) if is_test && pytest::is_test_class(nested) => {
-                    self.scan_test_class(nested, &format!("{name}::{}", nested.name.id));
-                }
-                Stmt::ClassDef(nested) => self.scan_class(nested, symbol, name, false),
+                Stmt::ClassDef(nested) => match tests.filter(|tests| tests.is_test_class(nested)) {
+                    Some(tests) => {
+                        let nested_name = format!("{name}::{}", nested.name.id);
+                        self.scan_test_class(nested, &nested_name, tests);
+                    }
+                    None => self.scan_class(nested, symbol, name, None),
+                },
                 _ => {}
             }
         }
@@ -1166,9 +1692,42 @@ impl ApiInfo {
 
     /// Scan a test class, whose tests are symbols of their own. Its other code is part of the
     /// scope of the class.
-    fn scan_test_class(&mut self, class: &StmtClassDef, name: &str) {
-        self.scan_class(class, &pytest::class_scope(name), name, true);
+    fn scan_test_class(&mut self, class: &StmtClassDef, name: &str, tests: &Collection) {
+        self.scan_class(class, &pytest::class_scope(name), name, Some(tests));
     }
+}
+
+/// What is known of a class from its definition.
+fn collect_class(class: &StmtClassDef) -> Class {
+    let mut collected = Class {
+        bases: class
+            .arguments
+            .iter()
+            .flat_map(|arguments| &arguments.args)
+            .filter_map(attribute_path)
+            .collect(),
+        ..Class::default()
+    };
+    for stmt in &class.body {
+        let Stmt::FunctionDef(method) = stmt else {
+            continue;
+        };
+        let name = method.name.id.as_str();
+        if matches!(name, "__init__" | "__new__") {
+            let parameters = &method.parameters;
+            collected.takes_app |= parameters
+                .posonlyargs
+                .iter()
+                .chain(&parameters.args)
+                .chain(&parameters.kwonlyargs)
+                .any(|parameter| parameter.parameter.name.as_str() == "app");
+        }
+        collected.methods.push((
+            name.to_string(),
+            returned_class_names(method.returns.as_deref()),
+        ));
+    }
+    collected
 }
 
 /// Scan the statements of `body` that are not definitions with `scanner`, and collect the
@@ -1219,6 +1778,9 @@ struct RoutePath {
     /// path whose start is not known.
     rooted: bool,
     segments: Vec<Segment>,
+    /// The application serving the path, when the route is followed to one at the top level
+    /// of a module.
+    app: Option<RouterId>,
 }
 
 /// The path of a request. Segments that are not literals are `None`.
@@ -1367,6 +1929,17 @@ struct ServedRoute<'g> {
     paths: Vec<RoutePath>,
 }
 
+impl ServedRoute<'_> {
+    /// Whether the route may be served by `app`.
+    fn is_served_by(&self, app: &RouterId) -> bool {
+        self.paths.is_empty()
+            || self
+                .paths
+                .iter()
+                .any(|path| path.app.as_ref().is_none_or(|served| served == app))
+    }
+}
+
 /// A router defined at the top level of a module.
 type RouterId = (ModuleId, String);
 
@@ -1378,6 +1951,8 @@ type IncludeId = (ModuleId, usize);
 struct Mount {
     rooted: bool,
     prefix: String,
+    /// The application, when the router is followed to one at the top level of a module.
+    app: Option<RouterId>,
 }
 
 /// What the routes of a router depend on through the routers they are included into.
@@ -1389,17 +1964,137 @@ struct Chain {
     includes: Vec<IncludeId>,
 }
 
+/// What a class is, by its dotted name outside of the workspace or, for classes of the
+/// workspace, by the best of what its bases are.
+fn classify<K: Copy + Ord>(
+    graph: &Graph,
+    module: ModuleId,
+    name: &DottedName,
+    by_name: impl Fn(&str) -> Option<K>,
+) -> (Option<K>, Vec<(ModuleId, String)>) {
+    let kind = graph
+        .qualified_names(module, &name.0, &name.1)
+        .iter()
+        .filter_map(|qualified| by_name(qualified))
+        .max();
+    let classes = graph
+        .definitions(module, &name.0, &name.1)
+        .into_iter()
+        .filter(|(module, class)| graph.modules[*module].api.classes.contains_key(class))
+        .collect();
+    (kind, classes)
+}
+
+/// Whether a dotted name is the application class of FastAPI or Starlette, and otherwise
+/// whether it is their router class.
+fn router_class_name(qualified: &str) -> Option<bool> {
+    match qualified {
+        "fastapi.FastAPI" | "fastapi.applications.FastAPI" | "starlette.applications.Starlette" => {
+            Some(true)
+        }
+        "fastapi.APIRouter" | "fastapi.routing.APIRouter" | "starlette.routing.Router" => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a class is an application, and otherwise a router, by the last part of its name.
+fn router_class_name_of(class: &DottedName) -> Option<bool> {
+    match class.1.last().unwrap_or(&class.0).as_str() {
+        "FastAPI" => Some(true),
+        "APIRouter" => Some(false),
+        _ => None,
+    }
+}
+
+/// Finds the routers and applications among the names assigned the result of a call.
+struct RouterClasses<'g, 'w> {
+    graph: &'g Graph<'w>,
+    known: HashMap<(ModuleId, DottedName), Option<bool>>,
+}
+
+impl RouterClasses<'_, '_> {
+    /// Whether the class `name` of `module` is an application, and otherwise whether it is a
+    /// router.
+    fn kind(&mut self, module: ModuleId, name: &DottedName) -> Option<bool> {
+        let key = (module, name.clone());
+        if let Some(&known) = self.known.get(&key) {
+            return known;
+        }
+        self.known.insert(key.clone(), None);
+        let (mut kind, classes) = classify(self.graph, module, name, router_class_name);
+        for (module, class) in classes {
+            let bases = &self.graph.modules[module].api.classes[&class].bases;
+            let inherited = bases
+                .iter()
+                .filter_map(|base| self.kind(module, base))
+                .max();
+            kind = kind.max(inherited);
+        }
+        self.known.insert(key, kind);
+        kind
+    }
+}
+
 struct Routes<'g, 'w> {
     graph: &'g Graph<'w>,
+    /// The routers and applications at the top level of modules.
+    routers: HashMap<RouterId, Router>,
     /// The places each router is included.
     includes: HashMap<RouterId, Vec<(IncludeId, &'g Include)>>,
     mounts: HashMap<RouterId, Vec<Mount>>,
     chains: HashMap<RouterId, Chain>,
 }
 
-impl<'g> Routes<'g, '_> {
-    fn router(&self, id: &RouterId) -> Option<&'g Router> {
-        self.graph.modules[id.0].api.routers.get(&id.1)
+impl<'g, 'w> Routes<'g, 'w> {
+    fn new(graph: &'g Graph<'w>) -> Self {
+        let mut classes = RouterClasses {
+            graph,
+            known: HashMap::new(),
+        };
+        let mut routers = HashMap::new();
+        for module in 0..graph.modules.len() {
+            for (name, candidate) in &graph.modules[module].api.routers {
+                let is_app = candidate
+                    .is_app
+                    .or_else(|| classes.kind(module, &candidate.class));
+                if let Some(is_app) = is_app {
+                    routers.insert(
+                        (module, name.clone()),
+                        Router {
+                            is_app,
+                            // Applications have no prefix.
+                            prefix: if is_app {
+                                Vec::new()
+                            } else {
+                                candidate.prefix.clone()
+                            },
+                            dependencies: candidate.dependencies.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        let mut routes = Self {
+            graph,
+            routers,
+            includes: HashMap::new(),
+            mounts: HashMap::new(),
+            chains: HashMap::new(),
+        };
+        for module in 0..graph.modules.len() {
+            for (index, include) in graph.modules[module].api.includes.iter().enumerate() {
+                for child in routes.routers(module, &include.child) {
+                    routes
+                        .includes
+                        .entry(child)
+                        .or_default()
+                        .push(((module, index), include));
+                }
+            }
+        }
+        routes
     }
 
     /// The string `parts` of `module` make up, when all of them are known.
@@ -1418,8 +2113,13 @@ impl<'g> Routes<'g, '_> {
         self.graph
             .definitions(module, &name.0, &name.1)
             .into_iter()
-            .filter(|id| self.router(id).is_some())
+            .filter(|id| self.routers.contains_key(id))
             .collect()
+    }
+
+    /// The prefix of the paths of the routes of a router, when it is known.
+    fn prefix(&self, id: &RouterId) -> Option<String> {
+        self.literal(id.0, &self.routers.get(id)?.prefix)
     }
 
     /// The prefixes a router is mounted at, following the routers it is included into up to
@@ -1436,12 +2136,14 @@ impl<'g> Routes<'g, '_> {
         let unknown = |prefix: &str| Mount {
             rooted: false,
             prefix: prefix.to_string(),
+            app: None,
         };
         let mut mounts = Vec::new();
-        if self.router(id).is_some_and(|router| router.is_app) {
+        if self.routers.get(id).is_some_and(|router| router.is_app) {
             mounts.push(Mount {
                 rooted: true,
                 prefix: String::new(),
+                app: Some(id.clone()),
             });
         }
         for ((module, _), include) in self.includes.get(id).cloned().unwrap_or_default() {
@@ -1456,6 +2158,7 @@ impl<'g> Routes<'g, '_> {
                         Some(parent_prefix) => Mount {
                             rooted: parent.is_app,
                             prefix: format!("{parent_prefix}{prefix}"),
+                            app: None,
                         },
                         None => unknown(prefix),
                     });
@@ -1466,10 +2169,7 @@ impl<'g> Routes<'g, '_> {
                         mounts.push(unknown(prefix));
                     }
                     for parent in parents {
-                        let Some(parent_prefix) = self
-                            .router(&parent)
-                            .and_then(|router| self.literal(parent.0, &router.prefix))
-                        else {
+                        let Some(parent_prefix) = self.prefix(&parent) else {
                             mounts.push(unknown(prefix));
                             continue;
                         };
@@ -1477,6 +2177,7 @@ impl<'g> Routes<'g, '_> {
                             mounts.push(Mount {
                                 rooted: mount.rooted,
                                 prefix: format!("{}{parent_prefix}{prefix}", mount.prefix),
+                                app: mount.app,
                             });
                         }
                     }
@@ -1508,7 +2209,8 @@ impl<'g> Routes<'g, '_> {
         let mut chain = Chain::default();
         chain.nodes.push(NodeKey::Symbol(id.0, id.1.clone()));
         if self
-            .router(id)
+            .routers
+            .get(id)
             .is_some_and(|router| !router.dependencies.is_empty())
         {
             chain
@@ -1542,16 +2244,14 @@ impl<'g> Routes<'g, '_> {
         };
         let mut paths = Vec::new();
         for router in routers {
-            let Some(prefix) = self
-                .router(router)
-                .and_then(|definition| self.literal(router.0, &definition.prefix))
-            else {
+            let Some(prefix) = self.prefix(router) else {
                 continue;
             };
             for mount in self.mounts(router, &mut Vec::new()) {
                 paths.push(RoutePath {
                     rooted: mount.rooted,
                     segments: route_segments(&format!("{}{prefix}{path}", mount.prefix)),
+                    app: mount.app,
                 });
             }
         }
@@ -1559,6 +2259,7 @@ impl<'g> Routes<'g, '_> {
             paths.push(RoutePath {
                 rooted: false,
                 segments: route_segments(path),
+                app: None,
             });
         }
         paths.dedup();
@@ -1566,79 +2267,373 @@ impl<'g> Routes<'g, '_> {
     }
 }
 
-/// Whether the names of the scopes hold clients, found by following clients from where they
+/// What a client class sends its requests to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ClientClass {
+    /// The network, unless it is created with a transport for an application.
+    Http,
+    /// An application in the process.
+    App,
+}
+
+/// Whether a dotted name is an HTTP client class requests are followed from, besides their
+/// subclasses in the workspace: the clients of httpx, and the test clients built on them.
+fn client_class_name(qualified: &str) -> Option<ClientClass> {
+    if matches!(
+        qualified,
+        "fastapi.testclient.TestClient" | "starlette.testclient.TestClient"
+    ) {
+        return Some(ClientClass::App);
+    }
+    ["httpx.", "httpx2."]
+        .iter()
+        .filter_map(|package| qualified.strip_prefix(package))
+        .map(|class| class.strip_prefix("_client.").unwrap_or(class))
+        .any(|class| matches!(class, "AsyncClient" | "BaseClient" | "Client"))
+        .then_some(ClientClass::Http)
+}
+
+/// A client sending requests to an application in the process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Client {
+    /// Whether its requests are relative to the root of the application.
+    rooted: bool,
+    /// The applications it may send its requests to, or `None` when they are not known.
+    apps: Option<BTreeSet<RouterId>>,
+}
+
+impl Client {
+    /// A client nothing more is known about.
+    const UNKNOWN: Self = Self {
+        rooted: false,
+        apps: None,
+    };
+
+    /// What holds for both this client and `other`.
+    fn or(mut self, other: &Self) -> Self {
+        self.rooted &= other.rooted;
+        self.apps = match (self.apps, &other.apps) {
+            (Some(mut apps), Some(others)) => {
+                apps.extend(others.iter().cloned());
+                Some(apps)
+            }
+            _ => None,
+        };
+        self
+    }
+}
+
+/// Which expressions of the scopes are clients, found by following clients from where they
 /// are created through fixtures, calls and return values.
 struct Clients<'g, 'w> {
     graph: &'g Graph<'w>,
-    classes: HashMap<(ModuleId, DottedName), bool>,
+    /// The routers and applications at the top level of modules.
+    routers: &'g HashMap<RouterId, Router>,
+    classes: HashMap<(ModuleId, DottedName), Option<ClientClass>>,
+    /// The client classes of the workspace.
+    client_classes: HashSet<(ModuleId, String)>,
+    /// The methods of those classes by name, as the module and class of each.
+    methods: HashMap<&'g str, Vec<(ModuleId, &'g str)>>,
+    /// The names of the methods among them returning a client.
+    chaining: HashSet<&'g str>,
     chains: HashMap<ModuleId, Vec<ModuleId>>,
-    /// Per scope, the names holding a client and whether its requests are relative to the
-    /// root of the application.
-    names: HashMap<(ModuleId, usize), HashMap<String, bool>>,
+    /// Per scope, the names holding a client.
+    names: HashMap<(ModuleId, usize), HashMap<String, Client>>,
     /// Functions and fixtures returning a client.
-    providers: HashMap<(ModuleId, String), bool>,
+    providers: HashMap<(ModuleId, String), Client>,
     /// Parameters passed a client by a caller.
-    parameters: HashMap<(ModuleId, usize, String), bool>,
+    parameters: HashMap<(ModuleId, usize, String), Client>,
     /// Names at the top level of modules holding a client.
-    globals: HashMap<(ModuleId, String), bool>,
+    globals: HashMap<(ModuleId, String), Client>,
+    /// Parameters filled in by fixtures from outside of the workspace, and functions,
+    /// annotated with a class of clients that always send their requests to an application.
+    /// They are clients nothing more is known about, unless a client is followed to them.
+    annotated_parameters: HashSet<(ModuleId, usize, &'g str)>,
+    annotated_functions: HashSet<(ModuleId, &'g str)>,
+    /// Whether the annotations are used yet. They are left out until the clients that can
+    /// be followed are, as those tell more.
+    use_annotations: bool,
+    router_classes: RouterClasses<'g, 'w>,
+    /// The functions whose returned clients are being found.
+    evaluating: Vec<(ModuleId, usize)>,
     changed: bool,
 }
 
-impl<'g> Clients<'g, '_> {
+impl<'g, 'w> Clients<'g, 'w> {
+    fn new(graph: &'g Graph<'w>, routers: &'g HashMap<RouterId, Router>) -> Self {
+        let mut clients = Self {
+            graph,
+            routers,
+            classes: HashMap::new(),
+            client_classes: HashSet::new(),
+            methods: HashMap::new(),
+            chaining: HashSet::new(),
+            chains: HashMap::new(),
+            names: HashMap::new(),
+            providers: HashMap::new(),
+            parameters: HashMap::new(),
+            globals: HashMap::new(),
+            annotated_parameters: HashSet::new(),
+            annotated_functions: HashSet::new(),
+            use_annotations: false,
+            router_classes: RouterClasses {
+                graph,
+                known: HashMap::new(),
+            },
+            evaluating: Vec::new(),
+            changed: true,
+        };
+        for module in 0..graph.modules.len() {
+            for (index, scope) in graph.modules[module].api.scopes.iter().enumerate() {
+                let mut is_client = |annotation: &[DottedName]| {
+                    annotation
+                        .iter()
+                        .any(|name| clients.class(module, name) == Some(ClientClass::App))
+                };
+                let mut annotated: Vec<_> = scope
+                    .parameters
+                    .iter()
+                    .filter(|(_, annotation)| scope.injected && is_client(annotation))
+                    .map(|(name, _)| (module, index, name.as_str()))
+                    .collect();
+                if !annotated.is_empty() {
+                    let chain = pytest::conftest_chain(graph, module);
+                    annotated.retain(|(_, _, name)| {
+                        let from = usize::from(scope.function.as_deref().is_some_and(|function| {
+                            graph.modules[module].pytest.is_fixture_of(name, function)
+                        }));
+                        pytest::fixture_definitions(graph, &chain, name, from).is_empty()
+                    });
+                }
+                let function = scope
+                    .function
+                    .as_deref()
+                    .filter(|_| is_client(&scope.return_annotation));
+                clients.annotated_parameters.extend(annotated);
+                clients
+                    .annotated_functions
+                    .extend(function.map(|function| (module, function)));
+            }
+            for (name, class) in &graph.modules[module].api.classes {
+                if clients.class(module, &(name.clone(), Vec::new())).is_none() {
+                    continue;
+                }
+                clients.client_classes.insert((module, name.clone()));
+                for (method, returns) in &class.methods {
+                    clients
+                        .methods
+                        .entry(method.as_str())
+                        .or_default()
+                        .push((module, name.as_str()));
+                    if returns
+                        .iter()
+                        .any(|class| class.0 == "Self" || clients.class(module, class).is_some())
+                    {
+                        clients.chaining.insert(method.as_str());
+                    }
+                }
+            }
+        }
+        clients
+    }
+
     fn scope(&self, module: ModuleId, index: usize) -> &'g Scope {
         &self.graph.modules[module].api.scopes[index]
     }
 
-    /// Whether `name` of `module` is a client class.
-    fn is_client_class(&mut self, module: ModuleId, name: &DottedName) -> bool {
+    /// What kind of client class `name` of `module` is, if any.
+    fn class(&mut self, module: ModuleId, name: &DottedName) -> Option<ClientClass> {
         let key = (module, name.clone());
         if let Some(&known) = self.classes.get(&key) {
             return known;
         }
         // Classes deriving from themselves are not clients.
-        self.classes.insert(key.clone(), false);
+        self.classes.insert(key.clone(), None);
         let graph = self.graph;
-        let is_client = graph
-            .qualified_names(module, &name.0, &name.1)
-            .iter()
-            .any(|qualified| is_client_class_name(qualified))
-            || graph
-                .definitions(module, &name.0, &name.1)
-                .into_iter()
-                .any(|(module, class)| {
-                    graph.modules[module]
-                        .api
-                        .classes
-                        .get(&class)
-                        .is_some_and(|bases| {
-                            bases.iter().any(|base| self.is_client_class(module, base))
-                        })
-                });
-        self.classes.insert(key, is_client);
-        is_client
-    }
-
-    /// Whether calling `source` in `module` creates a client, and if so whether its requests
-    /// are relative to the root of the application.
-    fn created(&mut self, module: ModuleId, source: &Source) -> Option<bool> {
-        if self.is_client_class(module, &source.callee) {
-            return Some(source.rooted);
+        let (mut kind, classes) = classify(graph, module, name, client_class_name);
+        for (module, class) in classes {
+            let class = &graph.modules[module].api.classes[&class];
+            let inherited = class
+                .bases
+                .iter()
+                .filter_map(|base| self.class(module, base))
+                .max();
+            // A client created with an application sends its requests to it.
+            kind = kind.max(match inherited {
+                Some(ClientClass::Http) if class.takes_app => Some(ClientClass::App),
+                inherited => inherited,
+            });
         }
-        self.graph
-            .definitions(module, &source.callee.0, &source.callee.1)
-            .iter()
-            .filter_map(|function| self.providers.get(function).copied())
-            .reduce(|a, b| a && b)
+        self.classes.insert(key, kind);
+        kind
     }
 
-    /// Whether `name` holds a client in a scope.
-    fn held(&self, module: ModuleId, index: usize, name: &str) -> Option<bool> {
-        if let Some(&rooted) = self
+    /// The client created by calling `source` in a scope, if it creates one that sends its
+    /// requests to an application in the process.
+    fn created(&mut self, module: ModuleId, index: usize, source: &Source) -> Option<Client> {
+        let in_process = match self.class(module, &source.callee) {
+            Some(ClientClass::App) => true,
+            Some(ClientClass::Http) => source.in_process,
+            None => {
+                let graph = self.graph;
+                let mut clients = Vec::new();
+                for function in graph.definitions(module, &source.callee.0, &source.callee.1) {
+                    let api = &graph.modules[function.0].api;
+                    let Some(&scope_index) = api.functions.get(&function.1) else {
+                        continue;
+                    };
+                    // Functions calling each other are followed once.
+                    if self.evaluating.contains(&(function.0, scope_index)) {
+                        clients.extend(self.provided(&function));
+                        continue;
+                    }
+                    self.evaluating.push((function.0, scope_index));
+                    let scope = &api.scopes[scope_index];
+                    let mut returned = Vec::new();
+                    for expr in &scope.returns {
+                        // A client the function is passed is the one passed by this call.
+                        let mut parameters = Vec::new();
+                        if !self.passed(scope, expr, &mut Vec::new(), &mut parameters) {
+                            returned.extend(self.client(function.0, scope_index, expr));
+                            continue;
+                        }
+                        for parameter in parameters {
+                            let position = scope
+                                .parameters
+                                .iter()
+                                .position(|(name, _)| name == parameter);
+                            let argument = source.arguments.iter().find(|(slot, _)| match slot {
+                                Slot::Position(index) => Some(*index) == position,
+                                Slot::Keyword(keyword) => keyword == parameter,
+                            });
+                            returned.extend(match argument {
+                                Some((_, argument)) => self.client(module, index, argument),
+                                None => self.held(function.0, scope_index, parameter),
+                            });
+                        }
+                    }
+                    self.evaluating.pop();
+                    if returned.is_empty() {
+                        returned.extend(self.provided(&function));
+                    }
+                    clients.extend(returned);
+                }
+                return clients.into_iter().reduce(|a, b| a.or(&b));
+            }
+        };
+        if !in_process {
+            return None;
+        }
+        let scope = self.scope(module, index);
+        let apps = match &source.app {
+            None => None,
+            // An application imported inside the function.
+            Some(app) if app.1.is_empty() && scope.imports.contains_key(&app.0) => {
+                let (level, from, name) = &scope.imports[&app.0];
+                Some(
+                    self.graph
+                        .imported(module, *level, from.as_deref(), name)
+                        .into_iter()
+                        .filter(|id| self.routers.get(id).is_some_and(|router| router.is_app))
+                        .collect::<BTreeSet<_>>(),
+                )
+                .filter(|apps| !apps.is_empty())
+            }
+            // An application created in the scope is none of those at the top level of a
+            // module. What other local names hold is not known.
+            Some(app) if scope.locals.contains(&app.0) => {
+                let created = scope.sources.iter().any(|(name, expr)| {
+                    *name == app.0
+                        && app.1.is_empty()
+                        && matches!(expr, ClientExpr::Call(source)
+                            if self.router_classes.kind(module, &source.callee) == Some(true)
+                                || router_class_name_of(&source.callee) == Some(true))
+                });
+                created.then(BTreeSet::new)
+            }
+            Some(app) => Some(
+                self.graph
+                    .definitions(module, &app.0, &app.1)
+                    .into_iter()
+                    .filter(|id| self.routers.get(id).is_some_and(|router| router.is_app))
+                    .collect::<BTreeSet<_>>(),
+            )
+            .filter(|apps| !apps.is_empty()),
+        };
+        Some(Client {
+            rooted: source.rooted,
+            apps,
+        })
+    }
+
+    /// Whether `expr` is a client passed to the function of `scope`, as it is or through
+    /// methods returning a client, collecting the parameters it may be.
+    fn passed(
+        &self,
+        scope: &'g Scope,
+        expr: &'g ClientExpr,
+        visiting: &mut Vec<&'g str>,
+        parameters: &mut Vec<&'g str>,
+    ) -> bool {
+        let name = match expr {
+            ClientExpr::Name(name) => name,
+            ClientExpr::Call(source) => match source.callee.1.as_slice() {
+                [method] if self.chaining.contains(method.as_str()) => &source.callee.0,
+                _ => return false,
+            },
+            ClientExpr::Method(receiver, method) => {
+                return self.chaining.contains(method.as_str())
+                    && self.passed(scope, receiver, visiting, parameters);
+            }
+        };
+        // A name being followed already adds nothing.
+        if visiting.contains(&name.as_str()) {
+            return true;
+        }
+        visiting.push(name);
+        let is_parameter = scope
+            .parameters
+            .iter()
+            .any(|(parameter, _)| parameter == name);
+        if is_parameter {
+            parameters.push(name);
+        }
+        let mut is_passed = is_parameter;
+        for (_, source) in scope
+            .sources
+            .iter()
+            .filter(|(assigned, _)| assigned == name)
+        {
+            if !self.passed(scope, source, visiting, parameters) {
+                return false;
+            }
+            is_passed = true;
+        }
+        is_passed
+    }
+
+    /// The client a function or fixture returns, if it returns one.
+    fn provided(&self, function: &(ModuleId, String)) -> Option<Client> {
+        self.providers.get(function).cloned().or_else(|| {
+            (self.use_annotations
+                && self
+                    .annotated_functions
+                    .contains(&(function.0, function.1.as_str())))
+            .then_some(Client::UNKNOWN)
+        })
+    }
+
+    /// The client `name` holds in a scope, if it holds one.
+    fn held(&self, module: ModuleId, index: usize, name: &str) -> Option<Client> {
+        if let Some(client) = self
             .names
             .get(&(module, index))
             .and_then(|names| names.get(name))
         {
-            return Some(rooted);
+            return Some(client.clone());
+        }
+        if self.use_annotations && self.annotated_parameters.contains(&(module, index, name)) {
+            return Some(Client::UNKNOWN);
         }
         if self.scope(module, index).locals.contains(name) {
             return None;
@@ -1646,26 +2641,57 @@ impl<'g> Clients<'g, '_> {
         self.graph
             .definitions(module, name, &[])
             .iter()
-            .filter_map(|global| self.globals.get(global).copied())
-            .reduce(|a, b| a && b)
+            .filter_map(|global| self.globals.get(global).cloned())
+            .reduce(|a, b| a.or(&b))
     }
 
-    /// Record that `key` holds a client. Whether its requests are relative to the root of
-    /// the application only holds when it does for all clients it may be.
+    /// The client `expr` evaluates to in a scope, if it is one.
+    fn client(&mut self, module: ModuleId, index: usize, expr: &ClientExpr) -> Option<Client> {
+        match expr {
+            ClientExpr::Name(name) => self.held(module, index, name),
+            ClientExpr::Call(source) => {
+                // A method of a client returning a client, like `client.with_token(token)`.
+                if let [method] = source.callee.1.as_slice()
+                    && let Some(client) = self.held(module, index, &source.callee.0)
+                {
+                    return self.chaining.contains(method.as_str()).then_some(client);
+                }
+                self.created(module, index, source)
+            }
+            ClientExpr::Method(receiver, method) => self
+                .client(module, index, receiver)
+                .filter(|_| self.chaining.contains(method.as_str())),
+        }
+    }
+
+    /// Whether the scope is a method of a client class, whose instance is a client.
+    fn is_client_method(&self, module: ModuleId, index: usize) -> bool {
+        self.scope(module, index)
+            .method_of
+            .as_ref()
+            .is_some_and(|method| {
+                self.client_classes
+                    .contains(&(module, method.class.clone()))
+            })
+    }
+
+    /// Record that `key` holds `client`, besides the clients it is already known to hold.
     fn record<K: std::hash::Hash + Eq>(
-        map: &mut HashMap<K, bool>,
+        map: &mut HashMap<K, Client>,
         key: K,
-        rooted: bool,
+        client: Client,
         changed: &mut bool,
     ) {
         match map.get_mut(&key) {
-            Some(known) if *known && !rooted => {
-                *known = false;
-                *changed = true;
+            Some(known) => {
+                let merged = known.clone().or(&client);
+                if merged != *known {
+                    *known = merged;
+                    *changed = true;
+                }
             }
-            Some(_) => {}
             None => {
-                map.insert(key, rooted);
+                map.insert(key, client);
                 *changed = true;
             }
         }
@@ -1675,91 +2701,71 @@ impl<'g> Clients<'g, '_> {
     fn update(&mut self, module: ModuleId, index: usize) {
         let graph = self.graph;
         let scope = self.scope(module, index);
-        let mut names: HashMap<String, bool> = HashMap::new();
+        let mut names: Vec<(String, Client)> = Vec::new();
 
-        for (parameter, annotation) in &scope.parameters {
-            let mut rooted = Vec::new();
-            if annotation
-                .iter()
-                .any(|name| self.is_client_class(module, name))
-            {
-                // Nothing is known about the `base_url` of the client.
-                rooted.push(false);
-            }
+        for (parameter, _) in &scope.parameters {
+            let mut clients = Vec::new();
             if scope.injected {
                 let chain = self
                     .chains
                     .entry(module)
                     .or_insert_with(|| pytest::conftest_chain(graph, module));
                 // A fixture requesting its own name gets the fixture it overrides.
-                let from = usize::from(scope.function.as_ref() == Some(parameter));
+                let from = usize::from(scope.function.as_deref().is_some_and(|function| {
+                    graph.modules[module]
+                        .pytest
+                        .is_fixture_of(parameter, function)
+                }));
                 for fixture in pytest::fixture_definitions(graph, chain, parameter, from) {
-                    rooted.extend(self.providers.get(&fixture));
+                    clients.extend(self.provided(&fixture));
                 }
             }
-            rooted.extend(self.parameters.get(&(module, index, parameter.clone())));
-            if let Some(rooted) = rooted.into_iter().reduce(|a, b| a && b) {
-                names.insert(parameter.clone(), rooted);
+            clients.extend(
+                self.parameters
+                    .get(&(module, index, parameter.clone()))
+                    .cloned(),
+            );
+            if let Some(client) = clients.into_iter().reduce(|a, b| a.or(&b)) {
+                names.push((parameter.clone(), client));
             }
         }
-        for (name, source) in &scope.sources {
-            if let Some(rooted) = self.created(module, source) {
-                names.insert(name.clone(), rooted);
-            }
+        if self.is_client_method(module, index)
+            && let Some(method) = &scope.method_of
+        {
+            names.push((method.instance.clone(), Client::UNKNOWN));
         }
-        // Aliases may be chained.
-        for _ in 0..=scope.aliases.len() {
-            for (name, other) in &scope.aliases {
-                let rooted = names
-                    .get(other)
-                    .copied()
-                    .or_else(|| self.held(module, index, other));
-                if let Some(rooted) = rooted {
-                    names.entry(name.clone()).or_insert(rooted);
-                }
+        for (name, expr) in &scope.sources {
+            if let Some(client) = self.client(module, index, expr) {
+                names.push((name.clone(), client));
             }
         }
 
         let mut changed = false;
-        let known = self.names.entry((module, index)).or_default();
-        for (name, rooted) in names {
+        for (name, client) in names {
             if scope.symbol.is_none() {
-                Self::record(
-                    &mut self.globals,
-                    (module, name.clone()),
-                    rooted,
-                    &mut changed,
-                );
+                let global = (module, name.clone());
+                Self::record(&mut self.globals, global, client.clone(), &mut changed);
             }
-            Self::record(known, name, rooted, &mut changed);
+            let known = self.names.entry((module, index)).or_default();
+            Self::record(known, name, client, &mut changed);
         }
 
         if let Some(function) = &scope.function {
             let mut provided = Vec::new();
-            if scope
-                .return_annotation
-                .iter()
-                .any(|name| self.is_client_class(module, name))
-            {
-                provided.push(false);
-            }
             for returned in &scope.returns {
-                provided.extend(match returned {
-                    Returned::Name(name) => self.held(module, index, name),
-                    Returned::Call(source) => self.created(module, source),
-                });
+                provided.extend(self.client(module, index, returned));
             }
-            if let Some(rooted) = provided.into_iter().reduce(|a, b| a && b) {
+            if let Some(client) = provided.into_iter().reduce(|a, b| a.or(&b)) {
                 let key = (module, function.clone());
-                Self::record(&mut self.providers, key, rooted, &mut changed);
+                Self::record(&mut self.providers, key, client, &mut changed);
             }
         }
 
-        for (name, used) in &scope.uses {
+        for (expr, used) in &scope.uses {
             let Use::Argument { callee, slot } = used else {
                 continue;
             };
-            let Some(rooted) = self.held(module, index, name) else {
+            let Some(client) = self.client(module, index, expr) else {
                 continue;
             };
             for (target, function) in graph.definitions(module, &callee.0, &callee.1) {
@@ -1777,7 +2783,7 @@ impl<'g> Clients<'g, '_> {
                 };
                 if let Some(parameter) = parameter {
                     let key = (target, scope, parameter.clone());
-                    Self::record(&mut self.parameters, key, rooted, &mut changed);
+                    Self::record(&mut self.parameters, key, client.clone(), &mut changed);
                 }
             }
         }
@@ -1795,28 +2801,91 @@ impl<'g> Clients<'g, '_> {
                     .contains_key(function)
             })
     }
+
+    /// Whether calling `method` of a client does nothing but what is followed: it is a
+    /// method of a client class of the workspace, or one known not to send a request.
+    fn is_followed_method(&self, method: &str) -> bool {
+        self.methods.contains_key(method) || QUIET_CLIENT_METHODS.contains(&method)
+    }
+
+    /// The methods named `method` of the client classes of the workspace, which calling the
+    /// method of a client may run.
+    fn methods_named(&self, method: &str) -> Vec<NodeKey> {
+        self.methods
+            .get(method)
+            .into_iter()
+            .flatten()
+            .map(|(module, class)| NodeKey::ClientMethod(*module, format!("{class}.{method}")))
+            .collect()
+    }
 }
 
-/// Replace the names in `parts` with the string constants they are, or with wildcards.
+/// Replace the names and calls in `parts` with the strings they are, or with wildcards.
 fn resolve_parts(graph: &Graph, module: ModuleId, parts: &[Part], depth: usize) -> Vec<Part> {
     let mut resolved = Vec::new();
     for part in parts {
-        let Part::Name(name) = part else {
-            resolved.push(part.clone());
-            continue;
-        };
-        let constant = graph
-            .definitions(module, &name.0, &name.1)
-            .into_iter()
-            .find_map(|(module, constant)| {
-                let parts = graph.modules[module].api.constants.get(&constant)?;
-                Some((module, parts))
-            });
-        match constant {
-            Some((module, parts)) if depth < 8 => {
-                resolved.extend(resolve_parts(graph, module, parts, depth + 1));
+        match part {
+            Part::Literal(_) | Part::Wildcard => resolved.push(part.clone()),
+            // What callers pass is not followed.
+            Part::Parameter(_) => resolved.push(Part::Wildcard),
+            Part::Name(name) => {
+                let constant = graph
+                    .definitions(module, &name.0, &name.1)
+                    .into_iter()
+                    .find_map(|(module, constant)| {
+                        let parts = graph.modules[module].api.constants.get(&constant)?;
+                        Some((module, parts))
+                    });
+                match constant {
+                    Some((module, parts)) if depth < 8 => {
+                        resolved.extend(resolve_parts(graph, module, parts, depth + 1));
+                    }
+                    _ => resolved.push(Part::Wildcard),
+                }
             }
-            _ => resolved.push(Part::Wildcard),
+            Part::Call { callee, arguments } => {
+                // The string the function returns, with its parameters replaced by the
+                // arguments of the call.
+                let functions: Vec<_> = graph
+                    .definitions(module, &callee.0, &callee.1)
+                    .into_iter()
+                    .filter_map(|(target, function)| {
+                        let api = &graph.modules[target].api;
+                        Some((target, &api.scopes[*api.functions.get(&function)?]))
+                    })
+                    .collect();
+                let returned = match functions.as_slice() {
+                    [(target, scope)] if depth < 8 => {
+                        scope.string_return().map(|parts| (*target, *scope, parts))
+                    }
+                    _ => None,
+                };
+                let Some((target, scope, returned)) = returned else {
+                    resolved.push(Part::Wildcard);
+                    continue;
+                };
+                for part in returned {
+                    let Part::Parameter(parameter) = part else {
+                        let part = std::slice::from_ref(part);
+                        resolved.extend(resolve_parts(graph, target, part, depth + 1));
+                        continue;
+                    };
+                    let position = scope
+                        .parameters
+                        .iter()
+                        .position(|(name, _)| name == parameter);
+                    let argument = arguments.iter().find(|(slot, _)| match slot {
+                        Slot::Position(index) => Some(*index) == position,
+                        Slot::Keyword(keyword) => keyword == parameter,
+                    });
+                    match argument {
+                        Some((_, parts)) => {
+                            resolved.extend(resolve_parts(graph, module, parts, depth + 1));
+                        }
+                        None => resolved.push(Part::Wildcard),
+                    }
+                }
+            }
         }
     }
     resolved
@@ -1829,28 +2898,11 @@ pub(super) fn add_api_edges(graph_mut: &mut Graph) {
     let modules = 0..graph.modules.len();
     if modules.clone().all(|module| {
         let api = &graph.modules[module].api;
-        api.routes.is_empty() && api.routers.is_empty() && api.includes.is_empty()
+        api.routes.is_empty() && api.includes.is_empty()
     }) {
         return;
     }
-
-    let mut routes = Routes {
-        graph,
-        includes: HashMap::new(),
-        mounts: HashMap::new(),
-        chains: HashMap::new(),
-    };
-    for module in modules.clone() {
-        for (index, include) in graph.modules[module].api.includes.iter().enumerate() {
-            for child in routes.routers(module, &include.child) {
-                routes
-                    .includes
-                    .entry(child)
-                    .or_default()
-                    .push(((module, index), include));
-            }
-        }
-    }
+    let mut routes = Routes::new(graph);
 
     let mut edges: Vec<(NodeKey, NodeKey)> = Vec::new();
     // What the routes depend on through their routers, which is followed from the routes
@@ -1862,22 +2914,24 @@ pub(super) fn add_api_edges(graph_mut: &mut Graph) {
     let mut served = Vec::new();
     for module in modules.clone() {
         for route in &graph.modules[module].api.routes {
-            let handlers = match &route.handler {
-                Handler::Symbol(symbol) => vec![(module, symbol.clone())],
-                Handler::Reference(name) => {
-                    let handlers = graph.definitions(module, &name.0, &name.1);
-                    // A handler that cannot be followed from requests stays a dependency of
-                    // the code registering it.
-                    if handlers.is_empty() {
-                        let owner = match &route.owner {
-                            Some(symbol) => NodeKey::Symbol(module, symbol.clone()),
-                            None => NodeKey::Body(module),
-                        };
-                        references.push((owner, module, name));
-                    }
-                    handlers
-                }
+            let owner = match &route.owner {
+                Some(symbol) => NodeKey::Symbol(module, symbol.clone()),
+                None => NodeKey::Body(module),
             };
+            let handlers = match &route.handler {
+                // The routes of a router created in a function are served by an application
+                // that is only reached through the function.
+                _ if route.is_local => Vec::new(),
+                Handler::Symbol(symbol) => vec![(module, symbol.clone())],
+                Handler::Reference(name) => graph.definitions(module, &name.0, &name.1),
+            };
+            // A handler that is not followed from requests stays a dependency of the code
+            // registering it.
+            if handlers.is_empty()
+                && let Handler::Reference(name) = &route.handler
+            {
+                references.push((owner, module, name));
+            }
             let routers = route
                 .router
                 .as_ref()
@@ -1902,18 +2956,21 @@ pub(super) fn add_api_edges(graph_mut: &mut Graph) {
         }
     }
 
+    for (id, router) in &routes.routers {
+        if router.dependencies.is_empty() {
+            continue;
+        }
+        let dependencies = NodeKey::RouterDependencies(id.0, id.1.clone());
+        // Without routes to follow them from, they stay dependencies of the router.
+        if !followed.contains(&dependencies) {
+            edges.push((NodeKey::Symbol(id.0, id.1.clone()), dependencies.clone()));
+        }
+        edges.push((NodeKey::AllRoutes, dependencies.clone()));
+    }
     for module in modules.clone() {
         let api = &graph.modules[module].api;
         for (name, router) in &api.routers {
-            if router.dependencies.is_empty() {
-                continue;
-            }
             let dependencies = NodeKey::RouterDependencies(module, name.clone());
-            // Without routes to follow them from, they stay dependencies of the router.
-            if !followed.contains(&dependencies) {
-                edges.push((NodeKey::Symbol(module, name.clone()), dependencies.clone()));
-            }
-            edges.push((NodeKey::AllRoutes, dependencies.clone()));
             for dependency in &router.dependencies {
                 references.push((dependencies.clone(), module, dependency));
             }
@@ -1943,42 +3000,55 @@ pub(super) fn add_api_edges(graph_mut: &mut Graph) {
         }
     }
 
-    let mut clients = Clients {
-        graph,
-        classes: HashMap::new(),
-        chains: HashMap::new(),
-        names: HashMap::new(),
-        providers: HashMap::new(),
-        parameters: HashMap::new(),
-        globals: HashMap::new(),
-        changed: true,
-    };
-    // Clients spread through fixtures, calls and return values until nothing new is found.
-    let mut rounds = 0;
-    while clients.changed && rounds < 32 {
-        clients.changed = false;
-        rounds += 1;
-        for module in modules.clone() {
-            for index in 0..graph.modules[module].api.scopes.len() {
-                clients.update(module, index);
+    let mut clients = Clients::new(graph, &routes.routers);
+    // Clients spread through fixtures, calls and return values until nothing new is found:
+    // first those followed from where they are created, then those only known by annotations.
+    for use_annotations in [false, true] {
+        clients.use_annotations = use_annotations;
+        clients.changed = true;
+        let mut rounds = 0;
+        while clients.changed && rounds < 32 {
+            clients.changed = false;
+            rounds += 1;
+            for module in modules.clone() {
+                for index in 0..graph.modules[module].api.scopes.len() {
+                    clients.update(module, index);
+                }
             }
         }
     }
 
+    // The applications whose routes may all be requested by some code.
+    let mut apps: BTreeSet<RouterId> = BTreeSet::new();
     for module in modules.clone() {
         let api = &graph.modules[module].api;
         for (index, scope) in api.scopes.iter().enumerate() {
-            let from = match &scope.symbol {
+            let mut from = match &scope.symbol {
                 Some(symbol) => NodeKey::Symbol(module, symbol.clone()),
                 None => NodeKey::Body(module),
             };
-            let mut all_routes = false;
+            // The requests of a method of a client class are sent by the code calling the
+            // method. Those of methods like `__init__` are sent by all code using the class.
+            if clients.is_client_method(module, index)
+                && let Some(method) = &scope.method_of
+                && !method.name.starts_with("__")
+            {
+                let class = from;
+                from = NodeKey::ClientMethod(module, format!("{}.{}", method.class, method.name));
+                edges.push((from.clone(), class));
+            }
+            // The clients that may send any request.
+            let mut unbounded: Vec<Client> = Vec::new();
             let mut requests = false;
 
             for request in &scope.requests {
-                let Some(rooted) = clients.held(module, index, &request.receiver) else {
+                let Some(client) = clients.client(module, index, &request.receiver) else {
                     continue;
                 };
+                // A client class of the workspace may send the request in its own way.
+                for method in clients.methods_named(&request.attribute) {
+                    edges.push((from.clone(), method));
+                }
                 let method = request.method.as_deref();
                 let path = match &request.url {
                     Url::RouteName(name) => {
@@ -1992,7 +3062,7 @@ pub(super) fn add_api_edges(graph_mut: &mut Graph) {
                         continue;
                     }
                     Url::Parts(parts) => {
-                        request_path(&resolve_parts(graph, module, parts, 0), rooted)
+                        request_path(&resolve_parts(graph, module, parts, 0), client.rooted)
                     }
                 };
                 // Requests to other hosts are not served by the application.
@@ -2001,13 +3071,19 @@ pub(super) fn add_api_edges(graph_mut: &mut Graph) {
                 };
                 requests = true;
                 if !path.rooted && path.segments.is_empty() {
-                    all_routes = true;
+                    unbounded.push(client);
                     continue;
                 }
                 for served in &served {
                     if method_matches(method, served.route.methods.as_deref())
                         && (served.paths.is_empty()
-                            || served.paths.iter().any(|route| path_matches(&path, route)))
+                            || served.paths.iter().any(|route| {
+                                path_matches(&path, route)
+                                    && match (&client.apps, &route.app) {
+                                        (Some(apps), Some(app)) => apps.contains(app),
+                                        _ => true,
+                                    }
+                            }))
                     {
                         edges.push((
                             from.clone(),
@@ -2023,27 +3099,59 @@ pub(super) fn add_api_edges(graph_mut: &mut Graph) {
                 edges.push((from.clone(), NodeKey::RouteTable));
             }
 
-            // A client handed to code that is not followed may send any request.
-            all_routes |= scope.uses.iter().any(|(name, used)| {
-                clients.held(module, index, name).is_some()
-                    && match used {
-                        Use::Argument { callee, .. } => !clients.is_followed(module, callee),
-                        Use::Escape => true,
+            // A client handed to code that is not followed may send any request. The methods
+            // of a client class are that code for the clients they are called on.
+            if !clients.is_client_method(module, index) {
+                for (expr, used) in &scope.uses {
+                    let is_followed = match used {
+                        Use::Argument { callee, .. } => clients.is_followed(module, callee),
+                        Use::Escape => false,
+                    };
+                    if !is_followed {
+                        unbounded.extend(clients.client(module, index, expr));
                     }
-            });
-            all_routes |= scope
-                .unbound
-                .iter()
-                .any(|source| clients.created(module, source).is_some());
-            // Only functions at the top level are followed to their callers.
-            all_routes |= scope.function.is_none()
-                && scope.symbol.is_some()
-                && scope.returns.iter().any(|returned| match returned {
-                    Returned::Name(name) => clients.held(module, index, name).is_some(),
-                    Returned::Call(source) => clients.created(module, source).is_some(),
-                });
-            if all_routes {
-                edges.push((from, NodeKey::AllRoutes));
+                }
+                for (receiver, method) in &scope.method_calls {
+                    if !clients.is_followed_method(method) {
+                        unbounded.extend(clients.client(module, index, receiver));
+                    }
+                }
+            }
+            for (receiver, method) in &scope.method_calls {
+                if clients.methods.contains_key(method.as_str())
+                    && clients.client(module, index, receiver).is_some()
+                {
+                    for method in clients.methods_named(method) {
+                        edges.push((from.clone(), method));
+                    }
+                }
+            }
+            if !clients.is_client_method(module, index) {
+                for expr in &scope.unbound {
+                    unbounded.extend(clients.client(module, index, expr));
+                }
+                // Only functions at the top level are followed to their callers.
+                if scope.function.is_none() && scope.symbol.is_some() {
+                    for expr in &scope.returns {
+                        unbounded.extend(clients.client(module, index, expr));
+                    }
+                }
+            }
+            match unbounded.into_iter().reduce(|a, b| a.or(&b)) {
+                None => {}
+                Some(Client {
+                    apps: Some(reached),
+                    ..
+                }) => {
+                    if reached.is_empty() {
+                        edges.push((from.clone(), NodeKey::UnknownAppRoutes));
+                    }
+                    for app in reached {
+                        edges.push((from.clone(), NodeKey::AppRoutes(app.0, app.1.clone())));
+                        apps.insert(app);
+                    }
+                }
+                Some(_) => edges.push((from, NodeKey::AllRoutes)),
             }
         }
     }
@@ -2055,6 +3163,27 @@ pub(super) fn add_api_edges(graph_mut: &mut Graph) {
             NodeKey::AllRoutes,
             NodeKey::Symbol(served.handler.0, served.handler.1.clone()),
         ));
+    }
+    edges.push((NodeKey::UnknownAppRoutes, NodeKey::ApiHooks));
+    edges.push((NodeKey::UnknownAppRoutes, NodeKey::RouteTable));
+    for served in &served {
+        if served.paths.is_empty() || served.paths.iter().any(|path| path.app.is_none()) {
+            edges.push((
+                NodeKey::UnknownAppRoutes,
+                NodeKey::Symbol(served.handler.0, served.handler.1.clone()),
+            ));
+        }
+    }
+    for app in apps {
+        let routes_of_app = NodeKey::AppRoutes(app.0, app.1.clone());
+        edges.push((routes_of_app.clone(), NodeKey::ApiHooks));
+        edges.push((routes_of_app.clone(), NodeKey::RouteTable));
+        for served in served.iter().filter(|served| served.is_served_by(&app)) {
+            edges.push((
+                routes_of_app.clone(),
+                NodeKey::Symbol(served.handler.0, served.handler.1.clone()),
+            ));
+        }
     }
     for module in modules {
         for hook in &graph.modules[module].api.hooks {
@@ -2142,8 +3271,8 @@ pub(super) fn route_table_changed(graph: &Graph, changed_files: &[ChangedFile]) 
 #[cfg(test)]
 mod tests {
     use super::{
-        Part, RequestPath, RoutePath, format_placeholders, is_client_class_name, method_matches,
-        path_matches, request_path, route_segments,
+        ClientClass, Part, RequestPath, RoutePath, client_class_name, format_placeholders,
+        method_matches, path_matches, request_path, route_segments,
     };
 
     fn literal(text: &str) -> Part {
@@ -2253,6 +3382,7 @@ mod tests {
             &RoutePath {
                 rooted,
                 segments: route_segments(&path),
+                app: None,
             },
         )
     }
@@ -2336,13 +3466,17 @@ mod tests {
             "httpx.AsyncClient",
             "httpx._client.BaseClient",
             "httpx2.AsyncClient",
+        ] {
+            assert_eq!(client_class_name(name), Some(ClientClass::Http), "{name}");
+        }
+        for name in [
             "starlette.testclient.TestClient",
             "fastapi.testclient.TestClient",
         ] {
-            assert!(is_client_class_name(name), "{name}");
+            assert_eq!(client_class_name(name), Some(ClientClass::App), "{name}");
         }
         for name in ["httpx.Response", "requests.Session", "myapp.Client"] {
-            assert!(!is_client_class_name(name), "{name}");
+            assert_eq!(client_class_name(name), None, "{name}");
         }
     }
 }

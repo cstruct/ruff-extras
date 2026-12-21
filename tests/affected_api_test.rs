@@ -200,15 +200,15 @@ fn routes_of_application_factories_match_the_end_of_requests() {
             "tests/test_orders.py::test_named",
             // Passes the client to a function with a parameter annotated as a client.
             "tests/test_orders.py::test_typed",
-            // Calls a method the subclass adds, which may send any request.
-            "tests/test_orders.py::test_custom_method",
             // Keeps a client in `self.client`, which is not followed.
             "tests/test_orders.py::TestUnittest",
-            // Not `test_unknown_route`, which requests `/v1/api/users/5`.
+            // Not `test_unknown_route`, which requests `/v1/api/users/5`, and not
+            // `test_custom_method`, which calls a method the subclass adds.
         ]
     );
 
-    // `create_order` serves `POST .../api/orders/`, which no request that can be told matches.
+    // `create_order` serves `POST .../api/orders/`, which the `create_order` method of the
+    // client subclass requests.
     let (_, node_ids) = affected_by_line("fastapi_factory", "app/orders.py", 13);
     assert_eq!(
         node_ids,
@@ -360,5 +360,104 @@ fn changes_to_handlers_do_not_select_other_requests() {
     assert_eq!(
         affected_by_changes("app/items.py", &[20], Some((20, "    return None\n"))),
         ["tests/api/test_api.py::test_list"]
+    );
+}
+
+/// The tests of the `fastapi_apps` fixture affected by adding or modifying `line` of `path`.
+/// The fixture has two applications of a class deriving from `FastAPI`, tests in files found
+/// by the `python_files` setting, and a client class deriving from `httpx.AsyncClient`.
+fn apps(path: &str, line: u32) -> Vec<String> {
+    affected_by_line("fastapi_apps", path, line).1
+}
+
+#[test]
+fn requests_match_the_routes_of_the_application_of_the_client() {
+    // Both applications serve `GET /items/{item_id}`. The clients are created with
+    // `ApiClient(app)`, and `test_local_app` requests the path from an application it creates.
+    assert_eq!(
+        apps("shop/items.py", 8),
+        ["shop_tests/items.py::test_read_item"]
+    );
+    assert_eq!(apps("admin/__init__.py", 8), ["admin_tests/items.py"]);
+}
+
+#[test]
+fn methods_of_a_client_that_are_not_called_may_request_anything() {
+    // `send = {"get": client.get, "head": client.head}` and `send[method]("/health")`: the
+    // test depends on all routes of the application of the client, and on no other.
+    assert_eq!(
+        apps("admin/__init__.py", 13),
+        ["admin_tests/items.py::test_methods"]
+    );
+    let (result, _) = affected_by_line("fastapi_apps", "admin/__init__.py", 13);
+    assert_eq!(
+        result.tests[0].trace,
+        ["<all routes of admin:app>", "admin:health"]
+    );
+}
+
+#[test]
+fn urls_are_followed_into_the_functions_returning_them() {
+    // `test_read_item` requests `item_url(1)`.
+    let (result, _) = affected_by_line("fastapi_apps", "shop/items.py", 8);
+    assert_eq!(result.tests[0].trace, ["shop.items:read_item"]);
+    assert_eq!(
+        apps("shop_tests/util.py", 13),
+        ["shop_tests/items.py::test_read_item"]
+    );
+}
+
+#[test]
+fn clients_are_followed_through_methods_returning_a_client() {
+    // `client.with_token("other").patch("/items/1")`
+    assert_eq!(
+        apps("shop/items.py", 13),
+        ["shop_tests/items.py::test_patch_item"]
+    );
+}
+
+#[test]
+fn clients_are_followed_through_fixtures_and_helpers() {
+    // The fixture `client` is defined by a function of another name, and returns what
+    // `login` returns: the client it is passed, through `with_token` and `cast`. `login`
+    // requests `POST /login`.
+    assert_eq!(
+        apps("shop/__init__.py", 10),
+        [
+            "shop_tests/items.py::test_read_item",
+            "shop_tests/items.py::test_patch_item",
+            "shop_tests/items.py::test_sessions",
+        ]
+    );
+    // `for session in (owner, base_client): session.get("/health")`
+    assert_eq!(
+        apps("shop/__init__.py", 15),
+        ["shop_tests/items.py::test_sessions"]
+    );
+}
+
+#[test]
+fn clients_sending_requests_over_the_network_are_not_followed() {
+    // `fetch_rates` requests a URL that is not known with a plain `httpx.AsyncClient`.
+    // It is only affected by its own changes, and by no route.
+    assert_eq!(
+        apps("shop/rates.py", 6),
+        ["shop_tests/items.py::test_rates"]
+    );
+}
+
+#[test]
+fn methods_of_client_classes_affect_the_tests_calling_them() {
+    let (result, node_ids) = affected_by_line("fastapi_apps", "lib/testing.py", 14);
+    // The method is part of the class, which every test with a client depends on.
+    assert_eq!(node_ids.len(), 5);
+    let patch = result
+        .tests
+        .iter()
+        .find(|test| test.name == "test_patch_item")
+        .unwrap();
+    assert_eq!(
+        patch.trace,
+        ["lib.testing:ApiClient.with_token", "lib.testing:ApiClient"]
     );
 }
