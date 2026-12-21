@@ -236,16 +236,114 @@ importing that module. Starting from every module of a package, the trace follow
 - `from module import name` to that symbol, including re-exports through `__init__.py`
 - `import module` and `from module import *` to everything in the module
 - references from a top-level definition to other top-level names in the same module
+- imports inside functions and classes, which belong to the definition containing them
 - the module bodies of parent packages, which run on import
 
 Modules are found under each member's `src/` directory, or the member directory itself, and
-imports are resolved within the workspace only. A file is treated as entirely changed when the
+imports are resolved within the workspace only. A module can also be imported by its path from
+the first parent directory without an `__init__.py`, so `tests/helpers.py` is found as `helpers`
+when `tests/` is not a package. A file is treated as entirely changed when the
 diff has no line information for it (lists of paths, deleted or renamed-away files), and a
 change to a member's `pyproject.toml` changes all of its modules. The JSON output lists the
 changed symbols under `changed_symbols`.
 
 Imports that cannot be seen statically, such as `importlib.import_module`, entry points or data
 files read at runtime, are not followed.
+
+## Affected tests
+
+`ruff-extras affected-tests` prints the pytest tests affected by a change: tests that changed
+themselves, and tests depending on code that changed. It reads changes from git:
+
+```bash
+# Uncommitted changes: the working tree compared with HEAD, including untracked files
+ruff-extras affected-tests
+
+# The working tree compared with another revision, or with its merge base with a branch
+ruff-extras affected-tests HEAD~3
+ruff-extras affected-tests --base origin/main
+
+# A range of commits; `main...HEAD` compares HEAD with its merge base with main
+ruff-extras affected-tests main..HEAD
+ruff-extras affected-tests v1.0.0..v1.1.0
+
+# Or any diff, or a list of changed paths
+git diff --cached | ruff-extras affected-tests --diff -
+```
+
+The output is one pytest node ID per line, relative to the current directory. A file is printed
+instead of its tests when all of them are affected, and a class when the class as a whole is:
+
+```
+packages/billing/tests/test_invoice.py::InvoiceTests::test_total
+packages/shop/tests/test_cart.py::TestDiscount
+packages/shop/tests/test_pricing.py::test_tax
+tests/test_smoke.py
+```
+
+Nothing is printed when no test is affected. `pytest` runs every test when it is given no
+arguments, so check for that before passing the output on:
+
+```bash
+tests=$(ruff-extras affected-tests --base origin/main)
+[ -z "$tests" ] || pytest $tests
+```
+
+`--output-format json` lists every affected test with whether it `changed` itself and, if not, a
+`trace` of the symbols leading from the test to the change. The node IDs printed by the text
+format are listed under `node_ids`, and the changed symbols under `changed_symbols`:
+
+```json
+{
+  "id": "packages/shop/tests/test_cart.py::test_currency",
+  "file": "/repo/packages/shop/tests/test_cart.py",
+  "name": "test_currency",
+  "changed": false,
+  "trace": ["conftest:settings", "conftest:load_settings", "shop.config:load_settings", "shop.config:DEFAULTS"]
+}
+```
+
+### How tests are selected
+
+Changes are mapped to symbols and followed through imports and references exactly as when
+[tracing imports](#tracing-imports), over the uv workspace containing the current directory (or
+`--project`). Without a uv workspace, the nearest directory with a `pyproject.toml`, or else the
+git repository, is treated as a single package. Code outside every workspace member, such as
+tests next to a virtual workspace root, is included as well.
+
+Tests are found the way pytest finds them by default: `test*` functions, and `test*` methods of
+`Test*` classes and of `unittest.TestCase` subclasses, in `test_*.py` and `*_test.py` files. Each
+test is traced on its own, so changing one method of a test class, or a function only some tests
+call, selects only those tests. Changing other code in a test class selects the whole class, as
+does a change reaching its base classes, whose tests it inherits.
+
+Besides what it references, a test depends on:
+
+- the fixtures it requests through parameters, `usefixtures` marks (on the test, its classes or
+  in `pytestmark`) and `request.getfixturevalue("name")`. Fixtures are looked up like pytest
+  does: in the test's module, then in the `conftest.py` of its directory and of each parent
+  directory, including fixtures imported there and fixtures overriding one of the same name
+- the fixtures those fixtures request, and autouse fixtures
+- the hooks (`pytest_*`) and module-level code of those `conftest.py` files, and everything in
+  the modules listed in `pytest_plugins`
+- everything that runs when the test's module and its `conftest.py` files are imported: the
+  module-level code of all modules they import, directly or indirectly
+
+The last point means a change to module-level code that binds no name, like a call registering
+a plugin, selects every test importing that module, even indirectly. So does a file changed
+without line information, such as an untracked or renamed file, and a change to a package's
+`pyproject.toml` selects every test importing that package.
+
+The lines of a diff are looked up in the files on disk. When a range does not end at the commit
+that is checked out, or there are uncommitted changes, the files that differ from the end of the
+range are treated as changed entirely, which selects more tests than necessary.
+
+Not everything a test depends on is visible in its code. These are not followed:
+
+- files that are not Python, such as test data, `uv.lock` and pytest configuration
+- names in strings, such as `mock.patch("package.module.name")`, and dynamic imports
+- fixtures from installed plugins, and custom `python_files`, `python_classes` and
+  `python_functions` settings
 
 ## Known Limitations
 

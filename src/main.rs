@@ -14,14 +14,15 @@ use ruff_extras::{
     resolve_absolute_module_path,
 };
 use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::{fmt::Write, process::ExitCode};
 use ty_project::{Db, ProjectDatabase, ProjectMetadata, metadata::Options};
 
 use crate::{
     args::{
-        AffectedCommand, AffectedOutputFormat, AffectedTrace, AnalysisGapOutput, CheckCommand, Cli,
-        Command, TerminalColor,
+        AffectedCommand, AffectedOutputFormat, AffectedTestsCommand, AffectedTestsOutputFormat,
+        AffectedTrace, AnalysisGapOutput, CheckCommand, Cli, Command, TerminalColor,
     },
     config::load_project_config,
     logging::setup_tracing,
@@ -52,10 +53,172 @@ fn main() -> Result<ExitCode> {
     match args.command {
         Command::Check(check_cmd) => check(check_cmd, cwd),
         Command::Affected(affected_cmd) => affected(affected_cmd, cwd.into_std_path_buf()),
+        Command::AffectedTests(affected_cmd) => {
+            affected_tests(affected_cmd, cwd.into_std_path_buf())
+        }
     }
 }
 
-fn affected(affected: AffectedCommand, cwd: std::path::PathBuf) -> Result<ExitCode> {
+fn affected_tests(affected: AffectedTestsCommand, cwd: PathBuf) -> Result<ExitCode> {
+    // Workspace paths are canonical, and test paths are printed relative to this directory.
+    let cwd = cwd.canonicalize().unwrap_or(cwd);
+    let project_path = affected
+        .project
+        .map_or_else(|| cwd.clone(), |project| cwd.join(project));
+    let workspace = Workspace::discover_project(&project_path)?;
+    let repository_root = find_repository_root(workspace.root());
+
+    let changed_files = match &affected.diff {
+        Some(path) => {
+            // Paths in git diffs are relative to the repository root.
+            let base_path = repository_root.as_deref().unwrap_or(&cwd);
+            changed_files_from_diff(&read_diff(path)?, base_path)
+        }
+        None => {
+            let repository_root = repository_root.ok_or_else(|| {
+                anyhow!(
+                    "`{}` is not in a git repository. Pass the changes with `--diff`.",
+                    workspace.root().display()
+                )
+            })?;
+            git_changed_files(
+                &repository_root,
+                affected.base.as_deref(),
+                affected.revision.as_deref(),
+            )?
+        }
+    };
+    let result = workspace.affected_tests(&changed_files);
+
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    match affected.output_format {
+        AffectedTestsOutputFormat::Text => {
+            for selector in &result.selectors {
+                writeln!(stdout, "{}", selector.node_id(&cwd))?;
+            }
+        }
+        AffectedTestsOutputFormat::Json => {
+            let node_ids: Vec<_> = result
+                .selectors
+                .iter()
+                .map(|selector| selector.node_id(&cwd))
+                .collect();
+            let tests: Vec<_> = result
+                .tests
+                .iter()
+                .map(|test| {
+                    serde_json::json!({
+                        "id": test.node_id(&cwd),
+                        "file": test.file,
+                        "name": test.name,
+                        "changed": test.changed,
+                        "trace": test.trace,
+                    })
+                })
+                .collect();
+            let output = serde_json::json!({
+                "workspace_root": workspace.root(),
+                "node_ids": node_ids,
+                "tests": tests,
+                "changed_symbols": result.changed_symbols,
+            });
+            writeln!(stdout, "{}", serde_json::to_string_pretty(&output)?)?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The files changed in a git repository, with absolute paths.
+///
+/// With `base`, the working tree is compared with the merge base of that ref. Otherwise
+/// `revision` is a revision to compare the working tree with, defaulting to `HEAD`, or a range
+/// of two commits to compare.
+fn git_changed_files(
+    repository_root: &Path,
+    base: Option<&str>,
+    revision: Option<&str>,
+) -> Result<Vec<ChangedFile>> {
+    let (arguments, range_end) = match (base, revision) {
+        (Some(base), _) => (vec!["--merge-base", base], None),
+        (None, None) => (vec!["HEAD"], None),
+        (None, Some(revision)) => (vec![revision], range_end(revision)),
+    };
+    let mut files =
+        changed_files_from_diff(&git_diff(repository_root, &arguments)?, repository_root);
+
+    match range_end {
+        // The working tree is part of the comparison, and git does not diff untracked files.
+        None => {
+            let untracked = git(
+                repository_root,
+                &["ls-files", "--others", "--exclude-standard", "-z"],
+            )?;
+            files.extend(nul_separated_paths(&untracked).map(|path| ChangedFile {
+                path: repository_root.join(path),
+                changes: None,
+            }));
+        }
+        // The diff describes the files at the end of the range. The lines it names can only
+        // be found in files on disk that are still the same as there.
+        Some(end) => {
+            let differing = git(
+                repository_root,
+                &["diff", "--name-only", "--no-renames", "-z", end, "--"],
+            )?;
+            let differing: std::collections::HashSet<_> = nul_separated_paths(&differing)
+                .map(|path| repository_root.join(path))
+                .collect();
+            for file in &mut files {
+                if differing.contains(&file.path) {
+                    file.changes = None;
+                }
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// The end of a revision range such as `main..HEAD` or `main...`, or `None` for a single
+/// revision.
+fn range_end(revision: &str) -> Option<&str> {
+    let (_, end) = revision
+        .split_once("...")
+        .or_else(|| revision.split_once(".."))?;
+    Some(if end.is_empty() { "HEAD" } else { end })
+}
+
+fn nul_separated_paths(output: &str) -> impl Iterator<Item = &str> {
+    output.split('\0').filter(|path| !path.is_empty())
+}
+
+/// Parse a diff into changed files with absolute paths.
+fn changed_files_from_diff(diff: &str, base_path: &Path) -> Vec<ChangedFile> {
+    parse_diff(diff)
+        .into_iter()
+        .map(|file| ChangedFile {
+            path: base_path.join(file.path),
+            changes: file.changes,
+        })
+        .collect()
+}
+
+/// Read a diff from a file, or from stdin for `-`.
+fn read_diff(path: &Path) -> Result<String> {
+    let diff = if path.as_os_str() == "-" {
+        let mut diff = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut diff)
+            .context("Failed to read diff from stdin")?;
+        diff
+    } else {
+        std::fs::read(path)
+            .with_context(|| format!("Failed to read diff from `{}`", path.display()))?
+    };
+    Ok(String::from_utf8_lossy(&diff).into_owned())
+}
+
+fn affected(affected: AffectedCommand, cwd: PathBuf) -> Result<ExitCode> {
     let project_path = affected
         .project
         .map_or_else(|| cwd.clone(), |project| cwd.join(project));
@@ -63,36 +226,24 @@ fn affected(affected: AffectedCommand, cwd: std::path::PathBuf) -> Result<ExitCo
     let repository_root = find_repository_root(workspace.root());
 
     let diff = match (&affected.base, &affected.diff) {
-        (Some(base), _) => git_diff(repository_root.as_deref().unwrap_or(workspace.root()), base)?,
-        (None, Some(path)) if path.as_os_str() != "-" => String::from_utf8_lossy(
-            &std::fs::read(path)
-                .with_context(|| format!("Failed to read diff from `{}`", path.display()))?,
-        )
-        .into_owned(),
-        (None, diff) => {
-            let mut stdin = std::io::stdin();
-            if diff.is_none() && stdin.is_terminal() {
+        (Some(base), _) => git_diff(
+            repository_root.as_deref().unwrap_or(workspace.root()),
+            &["--merge-base", base],
+        )?,
+        (None, Some(path)) => read_diff(path)?,
+        (None, None) => {
+            if std::io::stdin().is_terminal() {
                 return Err(anyhow!(
                     "No diff provided. Pipe a diff to stdin, or pass `--diff` or `--base`."
                 ));
             }
-            let mut diff = Vec::new();
-            stdin
-                .read_to_end(&mut diff)
-                .context("Failed to read diff from stdin")?;
-            String::from_utf8_lossy(&diff).into_owned()
+            read_diff(Path::new("-"))?
         }
     };
 
     // Paths in git diffs are relative to the repository root.
     let base_path = repository_root.as_deref().unwrap_or(&cwd);
-    let changed_files: Vec<_> = parse_diff(&diff)
-        .into_iter()
-        .map(|file| ChangedFile {
-            path: base_path.join(file.path),
-            changes: file.changes,
-        })
-        .collect();
+    let changed_files = changed_files_from_diff(&diff, base_path);
     let result = match affected.trace {
         AffectedTrace::Dependencies => {
             workspace.affected(changed_files.iter().map(|file| &file.path))
@@ -135,27 +286,41 @@ fn affected(affected: AffectedCommand, cwd: std::path::PathBuf) -> Result<ExitCo
     Ok(ExitCode::SUCCESS)
 }
 
-/// Diff the merge base of `base` against the working tree.
-fn git_diff(repository_root: &std::path::Path, base: &str) -> Result<String> {
+/// Diff the given revisions, e.g. `["HEAD"]` for the working tree against `HEAD`, or
+/// `["--merge-base", base]` for the working tree against its merge base with `base`.
+fn git_diff(repository_root: &Path, revisions: &[&str]) -> Result<String> {
+    // Anything else starting with a dash would be read as an option by git.
+    if let Some(revision) = revisions
+        .iter()
+        .find(|revision| revision.starts_with('-') && **revision != "--merge-base")
+    {
+        return Err(anyhow!("Invalid git revision `{revision}`"));
+    }
+    let mut arguments = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--find-renames",
+        "--unified=0",
+    ];
+    arguments.extend(revisions);
+    arguments.push("--");
+    git(repository_root, &arguments)
+}
+
+/// Run git in `repository_root`, returning what it prints.
+fn git(repository_root: &Path, arguments: &[&str]) -> Result<String> {
     let output = std::process::Command::new("git")
-        .args([
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--find-renames",
-            "--unified=0",
-            "--merge-base",
-            base,
-            "--",
-        ])
+        .args(arguments)
         .current_dir(repository_root)
         .output()
-        .context("Failed to run `git diff`")?;
+        .with_context(|| format!("Failed to run `git {}`", arguments[0]))?;
     if !output.status.success() {
         return Err(anyhow!(
-            "`git diff --merge-base {base}` failed: {}",
+            "`git {}` failed: {}",
+            arguments.join(" "),
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }

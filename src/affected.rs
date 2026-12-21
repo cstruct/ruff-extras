@@ -10,6 +10,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
 mod imports;
+mod pytest;
+
+pub use pytest::{AffectedTest, AffectedTests, TestSelector};
 
 /// A uv workspace: the root `pyproject.toml` declaring `[tool.uv.workspace]` and its members.
 #[derive(Debug, Clone)]
@@ -139,6 +142,16 @@ impl Workspace {
         let start = start
             .canonicalize()
             .with_context(|| format!("Failed to resolve `{}`", start.display()))?;
+        match Self::find(&start)? {
+            Some(workspace) => Ok(workspace),
+            None => bail!(
+                "No uv workspace found in `{}` or any parent directory",
+                start.display()
+            ),
+        }
+    }
+
+    fn find(start: &Path) -> Result<Option<Self>> {
         for directory in start.ancestors() {
             let pyproject_path = directory.join("pyproject.toml");
             if !pyproject_path.is_file() {
@@ -146,13 +159,47 @@ impl Workspace {
             }
             let pyproject = PyProject::read(&pyproject_path)?;
             if pyproject.workspace().is_some() {
-                return Self::from_root(directory, &pyproject);
+                return Self::from_root(directory, &pyproject).map(Some);
             }
         }
-        bail!(
-            "No uv workspace found in `{}` or any parent directory",
-            start.display()
-        )
+        Ok(None)
+    }
+
+    /// Find the Python code `start` belongs to, treating everything as part of some package.
+    ///
+    /// This is the uv workspace containing `start` if there is one. Otherwise it is a single
+    /// package: the first parent directory with a `pyproject.toml`, the git repository, or
+    /// `start` itself. Code of a workspace outside all of its members, such as tests next to a
+    /// virtual workspace root, belongs to an extra member at the workspace root.
+    pub fn discover_project(start: &Path) -> Result<Self> {
+        let start = start
+            .canonicalize()
+            .with_context(|| format!("Failed to resolve `{}`", start.display()))?;
+        let mut workspace = match Self::find(&start)? {
+            Some(workspace) => workspace,
+            None => Self {
+                root: start
+                    .ancestors()
+                    .find(|directory| directory.join("pyproject.toml").is_file())
+                    .map(Path::to_path_buf)
+                    .or_else(|| find_repository_root(&start))
+                    .unwrap_or_else(|| start.clone()),
+                members: Vec::new(),
+            },
+        };
+        let root = &workspace.root;
+        if !workspace.members.iter().any(|member| member.path == *root) {
+            let name = root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            workspace.members.push(WorkspaceMember {
+                name,
+                path: root.clone(),
+                requirements: BTreeSet::new(),
+            });
+        }
+        Ok(workspace)
     }
 
     fn from_root(root: &Path, pyproject: &PyProject) -> Result<Self> {

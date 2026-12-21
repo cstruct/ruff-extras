@@ -28,6 +28,50 @@ pub(crate) enum Command {
     Check(CheckCommand),
     /// List the uv workspace packages affected by a diff, including transitive dependents.
     Affected(AffectedCommand),
+    /// List the pytest tests affected by a change: tests that changed, and tests depending on
+    /// changed code.
+    AffectedTests(AffectedTestsCommand),
+}
+
+#[derive(Debug, Parser)]
+pub(crate) struct AffectedTestsCommand {
+    /// The git revision or range to take changes from [default: HEAD].
+    ///
+    /// A single revision, such as `HEAD` or `main`, is compared with the working tree, which
+    /// includes uncommitted changes and untracked files. A range compares two commits:
+    /// `main..HEAD`, or `main...HEAD` to compare with the merge base. Line numbers are taken
+    /// from the files on disk, so files that differ from the end of a range are treated as
+    /// changed entirely.
+    #[arg(value_name = "REVISION", conflicts_with_all = ["base", "diff"])]
+    pub(crate) revision: Option<String>,
+
+    /// Compare the working tree with the merge base of the given git ref.
+    #[arg(long, value_name = "REF", conflicts_with = "diff")]
+    pub(crate) base: Option<String>,
+
+    /// Read the changes from a diff in a file instead of from git (`-` reads from stdin).
+    ///
+    /// Accepts unified diffs, such as the output of `git diff`, and lists of paths, such as the
+    /// output of `git diff --name-only`. Paths are resolved relative to the git repository root.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) diff: Option<std::path::PathBuf>,
+
+    /// A directory inside the project or uv workspace [default: the current working directory].
+    #[arg(long, value_name = "PROJECT")]
+    pub(crate) project: Option<std::path::PathBuf>,
+
+    /// The format to print affected tests in.
+    #[arg(long, value_name = "FORMAT", default_value = "text")]
+    pub(crate) output_format: AffectedTestsOutputFormat,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum AffectedTestsOutputFormat {
+    /// Print pytest node IDs, one per line. Files and classes are printed instead of their
+    /// tests when all of them are affected.
+    Text,
+    /// Print each affected test and the reason it is affected as JSON.
+    Json,
 }
 
 #[derive(Debug, Parser)]
@@ -364,6 +408,30 @@ mod tests {
         };
         assert_eq!(affected.base.as_deref(), Some("origin/main"));
         assert_eq!(affected.output_format, AffectedOutputFormat::Json);
+    }
+
+    #[test]
+    fn affected_tests_reads_revision() {
+        let cli = Cli::try_parse_from(["ruff-extras", "affected-tests", "main...HEAD"]).unwrap();
+        let Command::AffectedTests(affected) = cli.command else {
+            panic!("expected affected-tests command");
+        };
+        assert_eq!(affected.revision.as_deref(), Some("main...HEAD"));
+        assert_eq!(affected.base, None);
+    }
+
+    #[test]
+    fn affected_tests_rejects_conflicting_sources() {
+        for arguments in [
+            ["main", "--base", "main"],
+            ["main", "--diff", "-"],
+            ["--base", "main", "--diff=-"],
+        ] {
+            let arguments = ["ruff-extras", "affected-tests"]
+                .into_iter()
+                .chain(arguments);
+            assert!(Cli::try_parse_from(arguments).is_err());
+        }
     }
 
     #[test]

@@ -14,24 +14,32 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Expr, ExprContext, PySourceType, Stmt};
+use ruff_python_ast::{Expr, ExprContext, PySourceType, Stmt, StmtClassDef};
 use ruff_python_parser::parse_unchecked_source;
 use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
+use super::pytest::{self, PytestInfo};
 use super::{AffectedPackage, AffectedPackages, ChangedFile, FileChanges, Workspace};
 
-type ModuleId = usize;
-type NodeId = usize;
+pub(super) type ModuleId = usize;
+pub(super) type NodeId = usize;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum NodeKey {
-    /// A name bound at the top level of a module.
+pub(super) enum NodeKey {
+    /// A name bound at the top level of a module. The tests of a test class are symbols of
+    /// their own, named like `TestClass::test_method`.
     Symbol(ModuleId, String),
     /// The top-level statements of a module that bind no names.
     Body(ModuleId),
     /// Everything in a module, as used by `import module` and `from module import *`.
     Whole(ModuleId),
+    /// Everything that runs when a module is imported: its body and, in turn, the modules it
+    /// imports at the top level.
+    Import(ModuleId),
+    /// What every test in a module depends on without referencing it: importing the module
+    /// and its `conftest.py` files, their hooks and autouse fixtures.
+    TestSetup(ModuleId),
 }
 
 /// Something a top-level statement depends on.
@@ -57,6 +65,8 @@ struct Unit {
     bindings: Vec<(String, Vec<Dependency>)>,
     /// What the statement depends on when it binds no names.
     body_dependencies: Vec<Dependency>,
+    /// The modules imported by the statement when it is an import.
+    imports: Vec<String>,
 }
 
 impl Unit {
@@ -70,22 +80,59 @@ impl Unit {
 }
 
 #[derive(Debug)]
-struct Module {
-    name: String,
-    member: usize,
+pub(super) struct Module {
+    pub(super) name: String,
+    pub(super) member: usize,
+    pub(super) path: PathBuf,
     is_package: bool,
     /// Top-level statements; empty for modules deleted by the diff.
     units: Vec<Unit>,
+    /// The tests and fixtures defined by the module.
+    pub(super) pytest: PytestInfo,
 }
 
-/// Collects the names loaded by an AST node.
-#[derive(Default)]
-struct NameCollector {
+/// Collects the names loaded by an AST node, and the imports nested inside it.
+struct NameCollector<'a> {
+    module: &'a str,
+    is_package: bool,
     names: BTreeSet<String>,
+    imports: Vec<Dependency>,
 }
 
-impl<'a> Visitor<'a> for NameCollector {
-    fn visit_expr(&mut self, expr: &'a Expr) {
+impl<'ast> Visitor<'ast> for NameCollector<'_> {
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        match stmt {
+            // Imports inside functions and classes bind local names, so what they import is a
+            // dependency of the enclosing statement.
+            Stmt::Import(import) => {
+                for alias in &import.names {
+                    self.imports
+                        .push(Dependency::Module(alias.name.id.to_string()));
+                }
+            }
+            Stmt::ImportFrom(import) => {
+                let Some(module) = resolve_from_module(
+                    self.module,
+                    self.is_package,
+                    import.level,
+                    import.module.as_ref().map(|module| module.id.as_str()),
+                ) else {
+                    return;
+                };
+                for alias in &import.names {
+                    let name = alias.name.id.to_string();
+                    self.imports.push(if name == "*" {
+                        Dependency::Star(module.clone())
+                    } else {
+                        Dependency::Symbol(module.clone(), name)
+                    });
+                }
+            }
+            _ => visitor::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
         if let Expr::Name(name) = expr
             && name.ctx == ExprContext::Load
         {
@@ -95,24 +142,37 @@ impl<'a> Visitor<'a> for NameCollector {
     }
 }
 
-impl NameCollector {
+impl NameCollector<'_> {
     fn into_dependencies(self) -> Vec<Dependency> {
-        self.names.into_iter().map(Dependency::Name).collect()
+        self.names
+            .into_iter()
+            .map(Dependency::Name)
+            .chain(self.imports)
+            .collect()
     }
 }
 
-fn stmt_dependencies(stmt: &Stmt) -> Vec<Dependency> {
-    let mut collector = NameCollector::default();
-    collector.visit_stmt(stmt);
-    collector.into_dependencies()
-}
-
-fn exprs_dependencies<'a>(exprs: impl IntoIterator<Item = &'a Expr>) -> Vec<Dependency> {
-    let mut collector = NameCollector::default();
-    for expr in exprs {
-        collector.visit_expr(expr);
+/// Resolve the module of a `from ... import` statement in `importer` to an absolute module name.
+fn resolve_from_module(
+    importer: &str,
+    importer_is_package: bool,
+    level: u32,
+    module: Option<&str>,
+) -> Option<String> {
+    if level == 0 {
+        return module.map(str::to_string);
     }
-    collector.into_dependencies()
+    let mut base: Vec<&str> = importer.split('.').collect();
+    if !importer_is_package {
+        base.pop();
+    }
+    for _ in 1..level {
+        base.pop()?;
+    }
+    if let Some(module) = module {
+        base.push(module);
+    }
+    (!base.is_empty()).then(|| base.join("."))
 }
 
 /// The top-level names an assignment target binds or mutates, e.g. `x` in `x.y[0] = 1`.
@@ -132,25 +192,55 @@ fn target_names(target: &Expr, names: &mut Vec<String>) {
 struct UnitExtractor<'a> {
     module: &'a str,
     is_package: bool,
+    /// Whether pytest collects tests from the module, which splits its test classes into a
+    /// symbol per test.
+    is_test_file: bool,
     source: &'a str,
     line_index: LineIndex,
     units: Vec<Unit>,
 }
 
 impl<'a> UnitExtractor<'a> {
-    fn extract(module: &'a str, is_package: bool, path: &Path, source: &'a str) -> Vec<Unit> {
-        let parsed = parse_unchecked_source(source, PySourceType::from(path));
+    fn extract(
+        module: &'a str,
+        is_package: bool,
+        is_test_file: bool,
+        source: &'a str,
+        body: &[Stmt],
+    ) -> Vec<Unit> {
         let mut extractor = Self {
             module,
             is_package,
+            is_test_file,
             source,
             line_index: LineIndex::from_source_text(source),
             units: Vec::new(),
         };
-        for stmt in &parsed.syntax().body {
-            extractor.collect(stmt);
-        }
+        extractor.collect_all(body);
         extractor.units
+    }
+
+    fn collector(&self) -> NameCollector<'a> {
+        NameCollector {
+            module: self.module,
+            is_package: self.is_package,
+            names: BTreeSet::new(),
+            imports: Vec::new(),
+        }
+    }
+
+    fn stmt_dependencies(&self, stmt: &Stmt) -> Vec<Dependency> {
+        let mut collector = self.collector();
+        collector.visit_stmt(stmt);
+        collector.into_dependencies()
+    }
+
+    fn exprs_dependencies<'e>(&self, exprs: impl IntoIterator<Item = &'e Expr>) -> Vec<Dependency> {
+        let mut collector = self.collector();
+        for expr in exprs {
+            collector.visit_expr(expr);
+        }
+        collector.into_dependencies()
     }
 
     fn line(&self, offset: TextSize) -> u32 {
@@ -175,7 +265,15 @@ impl<'a> UnitExtractor<'a> {
             last_line: self.line(end),
             bindings,
             body_dependencies,
+            imports: Vec::new(),
         });
+    }
+
+    /// Record the modules imported by the units pushed since there were `first` of them.
+    fn set_imports(&mut self, first: usize, imports: &[String]) {
+        for unit in &mut self.units[first..] {
+            unit.imports = imports.to_vec();
+        }
     }
 
     fn push_bindings(&mut self, stmt: &Stmt, targets: &[&Expr]) {
@@ -183,7 +281,7 @@ impl<'a> UnitExtractor<'a> {
         for target in targets {
             target_names(target, &mut names);
         }
-        let dependencies = stmt_dependencies(stmt);
+        let dependencies = self.stmt_dependencies(stmt);
         if names.is_empty() {
             self.push(stmt.range(), Vec::new(), dependencies);
         } else {
@@ -195,36 +293,65 @@ impl<'a> UnitExtractor<'a> {
         }
     }
 
-    /// Resolve the module of a `from ... import` statement to an absolute module name.
-    fn resolve_from_module(&self, level: u32, module: Option<&str>) -> Option<String> {
-        if level == 0 {
-            return module.map(str::to_string);
+    /// Split a test class into a unit per test, so that a change to one test does not change
+    /// the others. `name` is the symbol of the class: its name, prefixed with the names of the
+    /// test classes it is nested in.
+    ///
+    /// The class binds two symbols: `name`, which depends on everything in the class, and the
+    /// class scope, which covers the code shared by its tests (decorators, bases and all
+    /// statements that are not tests).
+    fn collect_test_class(&mut self, class: &StmtClassDef, name: String) {
+        let mut shared = self.collector();
+        for decorator in &class.decorator_list {
+            shared.visit_decorator(decorator);
         }
-        let mut base: Vec<&str> = self.module.split('.').collect();
-        if !self.is_package {
-            base.pop();
+        if let Some(arguments) = &class.arguments {
+            shared.visit_arguments(arguments);
         }
-        for _ in 1..level {
-            base.pop()?;
+        let mut class_dependencies = Vec::new();
+        for stmt in &class.body {
+            match stmt {
+                Stmt::FunctionDef(function) if pytest::is_test_function(function) => {
+                    let test = format!("{name}::{}", function.name.id);
+                    let dependencies = self.stmt_dependencies(stmt);
+                    self.push(stmt.range(), vec![(test.clone(), dependencies)], Vec::new());
+                    class_dependencies.push(Dependency::Name(test));
+                }
+                Stmt::ClassDef(nested) if pytest::is_test_class(nested) => {
+                    let nested_name = format!("{name}::{}", nested.name.id);
+                    self.collect_test_class(nested, nested_name.clone());
+                    class_dependencies.push(Dependency::Name(nested_name));
+                }
+                _ => shared.visit_stmt(stmt),
+            }
         }
-        if let Some(module) = module {
-            base.push(module);
-        }
-        (!base.is_empty()).then(|| base.join("."))
+        let scope = pytest::class_scope(&name);
+        class_dependencies.push(Dependency::Name(scope.clone()));
+        self.push(
+            class.range(),
+            vec![
+                (name, class_dependencies),
+                (scope, shared.into_dependencies()),
+            ],
+            Vec::new(),
+        );
     }
 
     fn collect(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::FunctionDef(function) => {
-                let dependencies = stmt_dependencies(stmt);
+                let dependencies = self.stmt_dependencies(stmt);
                 self.push(
                     stmt.range(),
                     vec![(function.name.id.to_string(), dependencies)],
                     Vec::new(),
                 );
             }
+            Stmt::ClassDef(class) if self.is_test_file && pytest::is_test_class(class) => {
+                self.collect_test_class(class, class.name.id.to_string());
+            }
             Stmt::ClassDef(class) => {
-                let dependencies = stmt_dependencies(stmt);
+                let dependencies = self.stmt_dependencies(stmt);
                 self.push(
                     stmt.range(),
                     vec![(class.name.id.to_string(), dependencies)],
@@ -243,6 +370,7 @@ impl<'a> UnitExtractor<'a> {
                 self.push_bindings(stmt, &targets);
             }
             Stmt::Import(import) => {
+                let mut imports = Vec::new();
                 let bindings = import
                     .names
                     .iter()
@@ -252,13 +380,18 @@ impl<'a> UnitExtractor<'a> {
                             Some(asname) => asname.id.to_string(),
                             None => module.split('.').next().unwrap_or(&module).to_string(),
                         };
+                        imports.push(module.clone());
                         (name, vec![Dependency::Module(module)])
                     })
                     .collect();
+                let first = self.units.len();
                 self.push(stmt.range(), bindings, Vec::new());
+                self.set_imports(first, &imports);
             }
             Stmt::ImportFrom(import) => {
-                let Some(module) = self.resolve_from_module(
+                let Some(module) = resolve_from_module(
+                    self.module,
+                    self.is_package,
                     import.level,
                     import.module.as_ref().map(|module| module.id.as_str()),
                 ) else {
@@ -266,8 +399,11 @@ impl<'a> UnitExtractor<'a> {
                 };
                 let mut bindings = Vec::new();
                 let mut body_dependencies = Vec::new();
+                // `from package import name` may import the submodule `package.name`.
+                let mut imports = vec![module.clone()];
                 for alias in &import.names {
                     let name = alias.name.id.to_string();
+                    imports.push(format!("{module}.{name}"));
                     if name == "*" {
                         body_dependencies.push(Dependency::Star(module.clone()));
                     } else {
@@ -278,12 +414,14 @@ impl<'a> UnitExtractor<'a> {
                         bindings.push((bound, vec![Dependency::Symbol(module.clone(), name)]));
                     }
                 }
+                let first = self.units.len();
                 if !bindings.is_empty() {
                     self.push(stmt.range(), bindings, Vec::new());
                 }
                 if !body_dependencies.is_empty() {
                     self.push(stmt.range(), Vec::new(), body_dependencies);
                 }
+                self.set_imports(first, &imports);
             }
             // For compound statements, the header becomes a unit spanning the whole statement and
             // the nested statements become units of their own. A changed line maps to the
@@ -295,7 +433,7 @@ impl<'a> UnitExtractor<'a> {
                         .iter()
                         .filter_map(|clause| clause.test.as_ref()),
                 );
-                self.push(stmt.range(), Vec::new(), exprs_dependencies(tests));
+                self.push(stmt.range(), Vec::new(), self.exprs_dependencies(tests));
                 self.collect_all(&if_stmt.body);
                 for clause in &if_stmt.elif_else_clauses {
                     self.collect_all(&clause.body);
@@ -304,7 +442,7 @@ impl<'a> UnitExtractor<'a> {
             Stmt::For(for_stmt) => {
                 let mut names = Vec::new();
                 target_names(&for_stmt.target, &mut names);
-                let dependencies = exprs_dependencies([&*for_stmt.iter]);
+                let dependencies = self.exprs_dependencies([&*for_stmt.iter]);
                 let bindings = names
                     .into_iter()
                     .map(|name| (name, dependencies.clone()))
@@ -317,7 +455,7 @@ impl<'a> UnitExtractor<'a> {
                 self.push(
                     stmt.range(),
                     Vec::new(),
-                    exprs_dependencies([&*while_stmt.test]),
+                    self.exprs_dependencies([&*while_stmt.test]),
                 );
                 self.collect_all(&while_stmt.body);
                 self.collect_all(&while_stmt.orelse);
@@ -330,7 +468,7 @@ impl<'a> UnitExtractor<'a> {
                     }
                 }
                 let dependencies =
-                    exprs_dependencies(with.items.iter().map(|item| &item.context_expr));
+                    self.exprs_dependencies(with.items.iter().map(|item| &item.context_expr));
                 let bindings = names
                     .into_iter()
                     .map(|name| (name, dependencies.clone()))
@@ -343,7 +481,11 @@ impl<'a> UnitExtractor<'a> {
                     let ruff_python_ast::ExceptHandler::ExceptHandler(handler) = handler;
                     handler.type_.as_deref()
                 });
-                self.push(stmt.range(), Vec::new(), exprs_dependencies(handler_types));
+                self.push(
+                    stmt.range(),
+                    Vec::new(),
+                    self.exprs_dependencies(handler_types),
+                );
                 self.collect_all(&try_stmt.body);
                 for handler in &try_stmt.handlers {
                     let ruff_python_ast::ExceptHandler::ExceptHandler(handler) = handler;
@@ -360,13 +502,13 @@ impl<'a> UnitExtractor<'a> {
                 self.push(
                     stmt.range(),
                     Vec::new(),
-                    exprs_dependencies(std::iter::once(&*match_stmt.subject).chain(guards)),
+                    self.exprs_dependencies(std::iter::once(&*match_stmt.subject).chain(guards)),
                 );
                 for case in &match_stmt.cases {
                     self.collect_all(&case.body);
                 }
             }
-            _ => self.push(stmt.range(), Vec::new(), stmt_dependencies(stmt)),
+            _ => self.push(stmt.range(), Vec::new(), self.stmt_dependencies(stmt)),
         }
     }
 
@@ -397,6 +539,25 @@ fn module_name(member_path: &Path, path: &Path) -> Option<(String, bool)> {
     (!parts.is_empty()).then(|| (parts.join("."), is_package))
 }
 
+/// Other names `path` can be imported by: the path from the first parent directory that is not
+/// a package, which is the directory pytest and `python path/to/script.py` add to `sys.path`.
+fn module_alias(member_path: &Path, path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    let stem = path.file_stem()?.to_str()?;
+    if stem != "__init__" {
+        parts.push(stem);
+    }
+    let mut directory = path.parent()?;
+    while directory != member_path
+        && (directory.join("__init__.py").is_file() || directory.join("__init__.pyi").is_file())
+    {
+        parts.push(directory.file_name()?.to_str()?);
+        directory = directory.parent()?;
+    }
+    parts.reverse();
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
 fn is_python_file(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|extension| extension.to_str()),
@@ -405,23 +566,30 @@ fn is_python_file(path: &Path) -> bool {
 }
 
 /// The dependency graph between the symbols and bodies of all modules in the workspace.
-struct Graph<'a> {
-    workspace: &'a Workspace,
-    modules: Vec<Module>,
+pub(super) struct Graph<'a> {
+    pub(super) workspace: &'a Workspace,
+    pub(super) modules: Vec<Module>,
     modules_by_name: HashMap<String, Vec<ModuleId>>,
-    modules_by_path: HashMap<PathBuf, ModuleId>,
+    pub(super) modules_by_path: HashMap<PathBuf, ModuleId>,
     /// Names bound at the top level of each module.
-    bound: Vec<HashSet<String>>,
+    pub(super) bound: Vec<HashSet<String>>,
     /// Modules star-imported by each module.
-    stars: Vec<Vec<String>>,
+    pub(super) stars: Vec<Vec<String>>,
     ids: HashMap<NodeKey, NodeId>,
     keys: Vec<NodeKey>,
     /// `dependencies[node]` lists the nodes `node` depends on.
     dependencies: Vec<Vec<NodeId>>,
 }
 
+/// The nodes reached by a change.
+pub(super) struct Taint {
+    pub(super) tainted: Vec<bool>,
+    /// The dependency each tainted node was first reached through; `None` for changed nodes.
+    pub(super) via: Vec<Option<NodeId>>,
+}
+
 impl<'a> Graph<'a> {
-    fn new(workspace: &'a Workspace, changed_files: &[ChangedFile]) -> Self {
+    pub(super) fn new(workspace: &'a Workspace, changed_files: &[ChangedFile]) -> Self {
         let mut graph = Self {
             workspace,
             modules: Vec::new(),
@@ -468,8 +636,16 @@ impl<'a> Graph<'a> {
         else {
             return;
         };
-        let units = std::fs::read_to_string(path)
-            .map(|source| UnitExtractor::extract(&name, is_package, path, &source))
+        let is_test_file = pytest::is_test_file(path);
+        let (units, pytest) = std::fs::read_to_string(path)
+            .map(|source| {
+                let parsed = parse_unchecked_source(&source, PySourceType::from(path));
+                let body = &parsed.syntax().body;
+                (
+                    UnitExtractor::extract(&name, is_package, is_test_file, &source, body),
+                    PytestInfo::collect(body, is_test_file),
+                )
+            })
             .unwrap_or_default();
         let id = self.modules.len();
         self.bound.push(
@@ -488,20 +664,23 @@ impl<'a> Graph<'a> {
                 })
                 .collect(),
         );
-        self.modules_by_name
-            .entry(name.clone())
-            .or_default()
-            .push(id);
+        let alias =
+            module_alias(&self.workspace.members[member].path, path).filter(|alias| *alias != name);
+        for name in std::iter::once(name.clone()).chain(alias) {
+            self.modules_by_name.entry(name).or_default().push(id);
+        }
         self.modules_by_path.insert(path.to_path_buf(), id);
         self.modules.push(Module {
             name,
             member,
+            path: path.to_path_buf(),
             is_package,
             units,
+            pytest,
         });
     }
 
-    fn node(&mut self, key: NodeKey) -> NodeId {
+    pub(super) fn node(&mut self, key: NodeKey) -> NodeId {
         if let Some(&id) = self.ids.get(&key) {
             return id;
         }
@@ -512,14 +691,14 @@ impl<'a> Graph<'a> {
         id
     }
 
-    fn edge(&mut self, from: NodeId, to: NodeId) {
+    pub(super) fn edge(&mut self, from: NodeId, to: NodeId) {
         if from != to {
             self.dependencies[from].push(to);
         }
     }
 
     /// Modules named `name`, preferring those in the importing member.
-    fn candidates(&self, name: &str, member: usize) -> Vec<ModuleId> {
+    pub(super) fn candidates(&self, name: &str, member: usize) -> Vec<ModuleId> {
         let Some(modules) = self.modules_by_name.get(name) else {
             return Vec::new();
         };
@@ -615,7 +794,7 @@ impl<'a> Graph<'a> {
     }
 
     /// The node for symbol `name` of `module`, resolving names the module does not bind itself.
-    fn symbol(&mut self, module: ModuleId, name: &str) -> NodeId {
+    pub(super) fn symbol(&mut self, module: ModuleId, name: &str) -> NodeId {
         let key = NodeKey::Symbol(module, name.to_string());
         if self.ids.contains_key(&key) || self.bound[module].contains(name) {
             return self.node(key);
@@ -635,8 +814,37 @@ impl<'a> Graph<'a> {
         symbol
     }
 
+    /// Add an [`NodeKey::Import`] node for every module.
+    pub(super) fn add_import_edges(&mut self) {
+        for module in 0..self.modules.len() {
+            let member = self.modules[module].member;
+            let name = &self.modules[module].name;
+            // Importing a module imports its parent packages first.
+            let mut imported: BTreeSet<&str> = name
+                .rsplit_once('.')
+                .map(|(parent, _)| parent)
+                .into_iter()
+                .collect();
+            for unit in &self.modules[module].units {
+                imported.extend(unit.imports.iter().map(String::as_str));
+            }
+            let targets: Vec<_> = imported
+                .into_iter()
+                .flat_map(|name| self.candidates(name, member))
+                .collect();
+
+            let import = self.node(NodeKey::Import(module));
+            let body = self.node(NodeKey::Body(module));
+            self.edge(import, body);
+            for target in targets {
+                let to = self.node(NodeKey::Import(target));
+                self.edge(import, to);
+            }
+        }
+    }
+
     /// The nodes changed by the edits in `file`.
-    fn changed_nodes(&mut self, file: &ChangedFile, seeds: &mut Vec<NodeId>) {
+    pub(super) fn changed_nodes(&mut self, file: &ChangedFile, seeds: &mut Vec<NodeId>) {
         let Some(member) = self.workspace.owner(&file.path) else {
             return;
         };
@@ -704,11 +912,13 @@ impl<'a> Graph<'a> {
             // Whole statements were removed; find out which names they bound.
             let name = &self.modules[module].name;
             let is_package = self.modules[module].is_package;
+            let parsed = parse_unchecked_source(&removal.text, PySourceType::from(path));
             removed_units.extend(UnitExtractor::extract(
                 name,
                 is_package,
-                path,
+                pytest::is_test_file(path),
                 &removal.text,
+                &parsed.syntax().body,
             ));
         }
 
@@ -732,18 +942,50 @@ impl<'a> Graph<'a> {
 
     fn member_of(&self, node: NodeId) -> usize {
         match &self.keys[node] {
-            NodeKey::Symbol(module, _) | NodeKey::Body(module) | NodeKey::Whole(module) => {
-                self.modules[*module].member
-            }
+            NodeKey::Symbol(module, _)
+            | NodeKey::Body(module)
+            | NodeKey::Whole(module)
+            | NodeKey::Import(module)
+            | NodeKey::TestSetup(module) => self.modules[*module].member,
         }
     }
 
-    fn describe(&self, node: NodeId) -> Option<String> {
+    pub(super) fn describe(&self, node: NodeId) -> Option<String> {
         match &self.keys[node] {
             NodeKey::Symbol(module, name) => Some(format!("{}:{name}", self.modules[*module].name)),
             NodeKey::Body(module) => Some(self.modules[*module].name.clone()),
-            NodeKey::Whole(_) => None,
+            NodeKey::Whole(_) | NodeKey::Import(_) | NodeKey::TestSetup(_) => None,
         }
+    }
+
+    /// Propagate changes from the changed nodes to everything depending on them. This marks the
+    /// same nodes as following the dependencies of every node to a changed node.
+    pub(super) fn taint(&self, seeds: &[NodeId]) -> Taint {
+        let mut dependents = vec![Vec::new(); self.keys.len()];
+        for (node, dependencies) in self.dependencies.iter().enumerate() {
+            for &dependency in dependencies {
+                dependents[dependency].push(node);
+            }
+        }
+        let mut tainted = vec![false; self.keys.len()];
+        let mut via = vec![None; self.keys.len()];
+        let mut queue = VecDeque::new();
+        for &seed in seeds {
+            if !tainted[seed] {
+                tainted[seed] = true;
+                queue.push_back(seed);
+            }
+        }
+        while let Some(node) = queue.pop_front() {
+            for &dependent in &dependents[node] {
+                if !tainted[dependent] {
+                    tainted[dependent] = true;
+                    via[dependent] = Some(node);
+                    queue.push_back(dependent);
+                }
+            }
+        }
+        Taint { tainted, via }
     }
 }
 
@@ -769,30 +1011,7 @@ impl Workspace {
             graph.changed_nodes(file, &mut seeds);
         }
 
-        // Propagate changes from the changed nodes to everything depending on them. This marks
-        // the same nodes as following the dependencies of every package to a changed node.
-        let mut dependents = vec![Vec::new(); graph.keys.len()];
-        for (node, dependencies) in graph.dependencies.iter().enumerate() {
-            for &dependency in dependencies {
-                dependents[dependency].push(node);
-            }
-        }
-        let mut tainted = vec![false; graph.keys.len()];
-        let mut queue = VecDeque::new();
-        for &seed in &seeds {
-            if !tainted[seed] {
-                tainted[seed] = true;
-                queue.push_back(seed);
-            }
-        }
-        while let Some(node) = queue.pop_front() {
-            for &dependent in &dependents[node] {
-                if !tainted[dependent] {
-                    tainted[dependent] = true;
-                    queue.push_back(dependent);
-                }
-            }
-        }
+        let Taint { tainted, .. } = graph.taint(&seeds);
 
         let mut affected = changed_members.clone();
         let mut affected_by = vec![BTreeSet::new(); self.members.len()];
