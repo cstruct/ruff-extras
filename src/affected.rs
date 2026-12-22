@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 mod fastapi;
 mod imports;
+mod lock;
 mod pytest;
 
 pub use pytest::{AffectedTest, AffectedTests, TestSelector};

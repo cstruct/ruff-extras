@@ -65,6 +65,30 @@ diff has no line information for it (lists of paths, deleted or renamed-away fil
 change to a member's `pyproject.toml` changes all of its modules. The JSON output lists the
 changed symbols under `changed_symbols`.
 
+### Changed dependencies
+
+A change to the `uv.lock` of the workspace is followed to the code importing the packages that
+changed. Each changed line is mapped to the package it is in, such as `uv.lock:httpx`, and a
+changed package also affects the packages depending on it, as the lock lists them: a new
+version of `h11` affects `httpcore`, and so `httpx`. Code depends on a package when it imports
+one of its modules, at the top of a module or inside a function.
+
+The modules of a package are read from the files of the packages installed in the virtual
+environment: `.venv` in the workspace root, or the active one. That tells that `PyYAML` is
+imported as `yaml`. When a package is not installed there, its modules are guessed from its
+name (`acme_toolkit` for `acme-toolkit`, `dateutil` for `python-dateutil`), and a package
+nothing seems to import affects all code of the workspace members requiring it.
+
+- A change to pytest, to a package registering a pytest plugin, or to a package one of those
+  depends on affects every test, as they take part in running all of them.
+- A change to the entry of a workspace member changes all of its modules, as a change to its
+  `pyproject.toml` does.
+- A change outside of the packages, or a lock without line information, is a change to all of
+  them.
+
+Packages that are used without being imported, such as a database driver named in a URL, are
+not followed.
+
 ### Methods
 
 The methods of a class are symbols of their own, like `core.shapes:Circle.area`, so a change

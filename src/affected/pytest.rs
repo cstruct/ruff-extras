@@ -1013,6 +1013,8 @@ fn add_tests(graph_mut: &mut Graph) -> Vec<TestNode> {
             resolver.request(name, 0);
         }
         let setup = NodeKey::TestSetup(module);
+        // Every test is run by pytest and its plugins.
+        edges.push((setup.clone(), Target::Node(NodeKey::TestRunner)));
         edges.extend(
             std::mem::take(&mut resolver.targets)
                 .into_iter()

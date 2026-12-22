@@ -26,6 +26,7 @@ use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::fastapi::{self, ApiInfo};
+use super::lock::{self, Installed, Lock};
 use super::pytest::{self, Collection, FixtureIndex, PytestInfo};
 use super::{AffectedPackage, AffectedPackages, ChangedFile, FileChanges, Workspace, is_in_paths};
 
@@ -70,6 +71,11 @@ pub(super) enum NodeKey {
     IncludeDependencies(ModuleId, usize),
     /// Which route serves a request. This changes when routes are modified or removed.
     RouteTable,
+    /// A package installed from outside of the workspace, by its normalized name, which the
+    /// code importing its modules depends on. It is only followed when `uv.lock` changed.
+    Package(String),
+    /// What runs every test: pytest and its plugins.
+    TestRunner,
 }
 
 /// Something a top-level statement depends on.
@@ -1426,6 +1432,8 @@ pub(super) struct Graph<'a> {
     pub(super) workspace: &'a Workspace,
     pub(super) modules: Vec<Module>,
     modules_by_name: HashMap<String, Vec<ModuleId>>,
+    /// The first segments of the names of the modules, like `shop` of `shop.cart`.
+    top_level: HashSet<String>,
     pub(super) modules_by_path: HashMap<PathBuf, ModuleId>,
     /// Names bound at the top level of each module.
     pub(super) bound: Vec<HashSet<String>>,
@@ -1454,6 +1462,9 @@ pub(super) struct Graph<'a> {
     dynamic_accesses: Vec<(NodeId, ModuleId, Vec<ClassRef>, bool)>,
     /// The methods that are only reached by accessing an attribute with their name.
     methods: Methods,
+    /// The imports of modules from outside of the workspace: the node importing and the
+    /// dotted name imported, like `httpx` or `google.cloud.storage`.
+    external_imports: Vec<(NodeId, String)>,
     /// What pytest collects as tests from the files of each workspace member.
     collections: Vec<Collection>,
     /// Where fixtures are found by name. Empty until tests are added to the graph.
@@ -1523,6 +1534,7 @@ impl<'a> Graph<'a> {
             workspace,
             modules: Vec::new(),
             modules_by_name: HashMap::new(),
+            top_level: HashSet::new(),
             modules_by_path: HashMap::new(),
             bound: Vec::new(),
             defined: Vec::new(),
@@ -1537,6 +1549,7 @@ impl<'a> Graph<'a> {
             accesses_any: HashSet::new(),
             dynamic_accesses: Vec::new(),
             methods: Methods::default(),
+            external_imports: Vec::new(),
             collections: workspace
                 .members
                 .iter()
@@ -1655,6 +1668,8 @@ impl<'a> Graph<'a> {
         let alias =
             module_alias(&self.workspace.members[member].path, path).filter(|alias| *alias != name);
         for name in std::iter::once(name.clone()).chain(alias) {
+            self.top_level
+                .extend(name.split('.').next().map(str::to_string));
             self.modules_by_name.entry(name).or_default().push(id);
         }
         self.modules_by_path.insert(path.to_path_buf(), id);
@@ -2029,12 +2044,14 @@ impl<'a> Graph<'a> {
                         .push((from, module, classes.clone(), true));
                 }
                 Dependency::Import(name) => {
+                    self.note_external(from, member, name, None);
                     for target in self.candidates(name, member) {
                         let to = self.node(NodeKey::Body(target));
                         self.edge(from, to);
                     }
                 }
                 Dependency::Module(name) | Dependency::Star(name) => {
+                    self.note_external(from, member, name, None);
                     for target in self.candidates(name, member) {
                         let to = self.node(NodeKey::Whole(target));
                         self.edge(from, to);
@@ -2042,6 +2059,7 @@ impl<'a> Graph<'a> {
                 }
                 // The attribute of the submodule, or the name when it is not a module.
                 Dependency::SubmoduleAttribute(module_name, name, path) => {
+                    self.note_external(from, member, module_name, Some(name));
                     let submodules = self.candidates(&format!("{module_name}.{name}"), member);
                     for target in self.candidates(module_name, member) {
                         let to = self.node(NodeKey::Body(target));
@@ -2057,6 +2075,7 @@ impl<'a> Graph<'a> {
                 }
                 Dependency::ImportFrom(module_name, name)
                 | Dependency::Symbol(module_name, name) => {
+                    self.note_external(from, member, module_name, Some(name));
                     let submodules = self.candidates(&format!("{module_name}.{name}"), member);
                     for target in self.candidates(module_name, member) {
                         let to = self.node(NodeKey::Body(target));
@@ -2079,6 +2098,25 @@ impl<'a> Graph<'a> {
                     }
                 }
             }
+        }
+    }
+
+    /// Record that `from` imports `module`, or `name` from it, when that is not a module of
+    /// the workspace.
+    fn note_external(&mut self, from: NodeId, member: usize, module: &str, name: Option<&str>) {
+        let imported = match name {
+            Some(name) => format!("{module}.{name}"),
+            None => module.to_string(),
+        };
+        // A module of the workspace, or something in one.
+        let is_internal = !self.candidates(module, member).is_empty()
+            || !self.candidates(&imported, member).is_empty()
+            || module
+                .split('.')
+                .next()
+                .is_some_and(|top| self.top_level.contains(top));
+        if !is_internal {
+            self.external_imports.push((from, imported));
         }
     }
 
@@ -2376,6 +2414,10 @@ impl<'a> Graph<'a> {
 
     /// The nodes changed by the edits in `file`.
     pub(super) fn changed_nodes(&mut self, file: &ChangedFile, seeds: &mut Vec<NodeId>) {
+        if file.path == self.workspace.root.join("uv.lock") {
+            self.changed_packages(file, seeds);
+            return;
+        }
         let Some(member) = self.workspace.owner(&file.path) else {
             return;
         };
@@ -2396,6 +2438,102 @@ impl<'a> Graph<'a> {
                 self.changed_units(module, &file.path, changes, seeds);
             }
             _ => seeds.push(self.node(NodeKey::Body(module))),
+        }
+    }
+
+    /// Add the packages changed by the edits to `uv.lock` to `seeds`, and make the code
+    /// importing them, or packages depending on them, depend on them.
+    ///
+    /// The modules of a package are told by the metadata of the packages installed in the
+    /// virtual environment of the workspace, `.venv` or the one that is active. Without it
+    /// they are guessed from the name of the package, and a package nothing seems to import
+    /// affects all code of the workspace members requiring it.
+    fn changed_packages(&mut self, file: &ChangedFile, seeds: &mut Vec<NodeId>) {
+        let root = self.workspace.root.clone();
+        let lock = std::fs::read_to_string(&file.path)
+            .ok()
+            .and_then(|text| Lock::parse(&text));
+        let Some(lock) = lock else {
+            // Without a lock that can be read, any package may have changed.
+            let package = self.node(NodeKey::Package("*".to_string()));
+            let importers: Vec<_> = self
+                .external_imports
+                .iter()
+                .map(|(node, _)| *node)
+                .collect();
+            let runner = self.node(NodeKey::TestRunner);
+            for importer in importers.into_iter().chain([runner]) {
+                self.edge(importer, package);
+            }
+            seeds.push(package);
+            return;
+        };
+        let venv = Some(root.join(".venv"))
+            .filter(|venv| venv.is_dir())
+            .or_else(|| std::env::var_os("VIRTUAL_ENV").map(PathBuf::from));
+        let installed = venv.and_then(|venv| Installed::read(&venv));
+
+        let affected = match lock.changed(file.changes.as_ref()) {
+            Some(changed) => lock.dependents(&changed),
+            None => lock
+                .packages
+                .iter()
+                .map(|package| (package.name.clone(), None))
+                .collect(),
+        };
+        for (name, dependency) in &affected {
+            let locked = lock.packages.iter().find(|package| package.name == *name);
+            if let Some(directory) = locked.and_then(|package| package.member.as_ref()) {
+                // A member of the workspace, whose code is followed itself. When its own
+                // entry changed, so did what it requires, as when its `pyproject.toml` does.
+                let path = root.join(directory);
+                let members = &self.workspace.members;
+                let member = members.iter().position(|member| member.path == path);
+                for module in 0..self.modules.len() {
+                    if dependency.is_none() && Some(self.modules[module].member) == member {
+                        seeds.push(self.node(NodeKey::Body(module)));
+                    }
+                }
+                continue;
+            }
+            let package = self.node(NodeKey::Package(name.clone()));
+            match dependency {
+                Some(dependency) => {
+                    let to = self.node(NodeKey::Package(dependency.clone()));
+                    self.edge(package, to);
+                }
+                None => seeds.push(package),
+            }
+
+            let known = installed
+                .as_ref()
+                .and_then(|installed| installed.modules(name));
+            let modules = known.map_or_else(|| lock::modules_by_name(name), <[String]>::to_vec);
+            let mut importers: Vec<NodeId> = self
+                .external_imports
+                .iter()
+                .filter(|(_, imported)| lock::imports_any(imported, &modules))
+                .map(|(node, _)| *node)
+                .collect();
+            if importers.is_empty() && known.is_none() {
+                // The package may be imported by a name that is not known.
+                for module in 0..self.modules.len() {
+                    let member = &self.workspace.members[self.modules[module].member];
+                    if member.requirements.contains(name) {
+                        importers.push(self.node(NodeKey::Body(module)));
+                    }
+                }
+            }
+            let is_runner = match (&installed, known) {
+                (Some(installed), Some(_)) => installed.is_test_runner(name),
+                _ => lock::is_test_runner_name(name),
+            };
+            if is_runner {
+                importers.push(self.node(NodeKey::TestRunner));
+            }
+            for importer in importers {
+                self.edge(importer, package);
+            }
         }
     }
 
@@ -2488,7 +2626,9 @@ impl<'a> Graph<'a> {
             NodeKey::AllRoutes
             | NodeKey::UnknownAppRoutes
             | NodeKey::ApiHooks
-            | NodeKey::RouteTable => None,
+            | NodeKey::RouteTable
+            | NodeKey::Package(_)
+            | NodeKey::TestRunner => None,
         }
     }
 
@@ -2496,7 +2636,9 @@ impl<'a> Graph<'a> {
         match &self.keys[node] {
             NodeKey::Symbol(module, name) => Some(format!("{}:{name}", self.modules[*module].name)),
             NodeKey::Body(module) => Some(self.modules[*module].name.clone()),
-            NodeKey::Whole(_)
+            NodeKey::Package(name) => Some(format!("uv.lock:{name}")),
+            NodeKey::TestRunner
+            | NodeKey::Whole(_)
             | NodeKey::Import(_)
             | NodeKey::TestSetup(_)
             | NodeKey::AllRoutes
@@ -2515,7 +2657,10 @@ impl<'a> Graph<'a> {
     pub(super) fn explain(&self, node: NodeId) -> String {
         let module = |module: &ModuleId| self.modules[*module].name.as_str();
         match &self.keys[node] {
-            NodeKey::Symbol(..) | NodeKey::Body(_) => self.describe(node).unwrap_or_default(),
+            NodeKey::Symbol(..) | NodeKey::Body(_) | NodeKey::Package(_) => {
+                self.describe(node).unwrap_or_default()
+            }
+            NodeKey::TestRunner => "<pytest and its plugins>".to_string(),
             NodeKey::Whole(id) => format!("<everything in {}>", module(id)),
             NodeKey::Import(id) => format!("<importing {}>", module(id)),
             NodeKey::TestSetup(id) => format!("<setup of tests in {}>", module(id)),

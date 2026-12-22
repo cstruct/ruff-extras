@@ -207,7 +207,9 @@ range are treated as changed entirely, which selects more tests than necessary.
 
 Not everything a test depends on is visible in its code. These are not followed:
 
-- files that are not Python, such as test data, `uv.lock` and pytest configuration
+- files that are not Python, such as test data and pytest configuration. Changes to `uv.lock`
+  are followed, see [Changed dependencies](affected.md#changed-dependencies).
+- packages used without being imported, such as a database driver named in a URL
 - names in strings, such as `mock.patch("package.module.name")`, and dynamic imports. Methods
   named by strings are followed, see [Methods](affected.md#methods).
 - methods called by code outside of the workspace on a value it is passed, when the class of

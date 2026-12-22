@@ -1,0 +1,33 @@
+version = 1
+revision = 3
+requires-python = ">=3.13"
+
+[[package]]
+name = "acme-images"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "acme-toolkit"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = { editable = "packages/app" }
+dependencies = [
+    { name = "acme-images" },
+    { name = "acme-toolkit" },
+    { name = "python-acme-dates" },
+]
+
+[[package]]
+name = "other"
+version = "0.1.0"
+source = { editable = "packages/other" }
+
+[[package]]
+name = "python-acme-dates"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
