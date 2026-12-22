@@ -2,27 +2,33 @@ use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
-use py_checked_exceptions::{
-    AnalysisEvent, AnalysisGap, AnalysisOptions, analyze_project_with_options,
-    resolve_absolute_module_path,
-};
 use rayon::ThreadPoolBuilder;
 use ruff_db::{
     diagnostic::{Diagnostic, DisplayDiagnosticConfig},
     max_parallelism,
     system::{OsSystem, SystemPath, SystemPathBuf},
 };
+use ruff_extras::affected::{ChangedFile, Workspace, find_repository_root, parse_diff};
+use ruff_extras::{
+    AnalysisEvent, AnalysisGap, AnalysisOptions, analyze_project_with_options,
+    resolve_absolute_module_path,
+};
+use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::{fmt::Write, process::ExitCode};
 use ty_project::{Db, ProjectDatabase, ProjectMetadata, metadata::Options};
 
 use crate::{
-    args::{AnalysisGapOutput, CheckCommand, Cli, Command, TerminalColor},
+    args::{
+        AffectedCommand, AffectedOutputFormat, AffectedTestsCommand, AffectedTestsOutputFormat,
+        AffectedTrace, AnalysisGapOutput, CheckCommand, Cli, Command, TerminalColor,
+    },
     config::load_project_config,
     logging::setup_tracing,
     printer::Printer,
 };
-use py_checked_exceptions::Exception;
+use ruff_extras::Exception;
 
 mod args;
 mod config;
@@ -38,7 +44,7 @@ fn main() -> Result<ExitCode> {
         SystemPathBuf::from_path_buf(cwd)
             .map_err(|path| {
                 anyhow!(
-                    "The current working directory `{}` contains non-Unicode characters. py-checked-exceptions only supports Unicode paths.",
+                    "The current working directory `{}` contains non-Unicode characters. ruff-extras only supports Unicode paths.",
                     path.display()
                 )
             })?
@@ -46,7 +52,289 @@ fn main() -> Result<ExitCode> {
 
     match args.command {
         Command::Check(check_cmd) => check(check_cmd, cwd),
+        Command::Affected(affected_cmd) => affected(affected_cmd, cwd.into_std_path_buf()),
+        Command::AffectedTests(affected_cmd) => {
+            affected_tests(affected_cmd, cwd.into_std_path_buf())
+        }
     }
+}
+
+fn affected_tests(affected: AffectedTestsCommand, cwd: PathBuf) -> Result<ExitCode> {
+    // Workspace paths are canonical, and test paths are printed relative to this directory.
+    let cwd = cwd.canonicalize().unwrap_or(cwd);
+    let project_path = affected
+        .project
+        .map_or_else(|| cwd.clone(), |project| cwd.join(project));
+    let workspace = Workspace::discover_project(&project_path)?;
+    let repository_root = find_repository_root(workspace.root());
+
+    let changed_files = match &affected.diff {
+        Some(path) => {
+            // Paths in git diffs are relative to the repository root.
+            let base_path = repository_root.as_deref().unwrap_or(&cwd);
+            changed_files_from_diff(&read_diff(path)?, base_path)
+        }
+        None => {
+            let repository_root = repository_root.ok_or_else(|| {
+                anyhow!(
+                    "`{}` is not in a git repository. Pass the changes with `--diff`.",
+                    workspace.root().display()
+                )
+            })?;
+            git_changed_files(
+                &repository_root,
+                affected.base.as_deref(),
+                affected.revision.as_deref(),
+            )?
+        }
+    };
+    let result = workspace.affected_tests(&changed_files);
+
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    match affected.output_format {
+        AffectedTestsOutputFormat::Text => {
+            for selector in &result.selectors {
+                writeln!(stdout, "{}", selector.node_id(&cwd))?;
+            }
+        }
+        AffectedTestsOutputFormat::Json => {
+            let node_ids: Vec<_> = result
+                .selectors
+                .iter()
+                .map(|selector| selector.node_id(&cwd))
+                .collect();
+            let tests: Vec<_> = result
+                .tests
+                .iter()
+                .map(|test| {
+                    serde_json::json!({
+                        "id": test.node_id(&cwd),
+                        "file": test.file,
+                        "name": test.name,
+                        "changed": test.changed,
+                        "trace": test.trace,
+                    })
+                })
+                .collect();
+            let output = serde_json::json!({
+                "workspace_root": workspace.root(),
+                "node_ids": node_ids,
+                "tests": tests,
+                "changed_symbols": result.changed_symbols,
+            });
+            writeln!(stdout, "{}", serde_json::to_string_pretty(&output)?)?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The files changed in a git repository, with absolute paths.
+///
+/// With `base`, the working tree is compared with the merge base of that ref. Otherwise
+/// `revision` is a revision to compare the working tree with, defaulting to `HEAD`, or a range
+/// of two commits to compare.
+fn git_changed_files(
+    repository_root: &Path,
+    base: Option<&str>,
+    revision: Option<&str>,
+) -> Result<Vec<ChangedFile>> {
+    let (arguments, range_end) = match (base, revision) {
+        (Some(base), _) => (vec!["--merge-base", base], None),
+        (None, None) => (vec!["HEAD"], None),
+        (None, Some(revision)) => (vec![revision], range_end(revision)),
+    };
+    let mut files =
+        changed_files_from_diff(&git_diff(repository_root, &arguments)?, repository_root);
+
+    match range_end {
+        // The working tree is part of the comparison, and git does not diff untracked files.
+        None => {
+            let untracked = git(
+                repository_root,
+                &["ls-files", "--others", "--exclude-standard", "-z"],
+            )?;
+            files.extend(nul_separated_paths(&untracked).map(|path| ChangedFile {
+                path: repository_root.join(path),
+                changes: None,
+            }));
+        }
+        // The diff describes the files at the end of the range. The lines it names can only
+        // be found in files on disk that are still the same as there.
+        Some(end) => {
+            let differing = git(
+                repository_root,
+                &["diff", "--name-only", "--no-renames", "-z", end, "--"],
+            )?;
+            let differing: std::collections::HashSet<_> = nul_separated_paths(&differing)
+                .map(|path| repository_root.join(path))
+                .collect();
+            for file in &mut files {
+                if differing.contains(&file.path) {
+                    file.changes = None;
+                }
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// The end of a revision range such as `main..HEAD` or `main...`, or `None` for a single
+/// revision.
+fn range_end(revision: &str) -> Option<&str> {
+    let (_, end) = revision
+        .split_once("...")
+        .or_else(|| revision.split_once(".."))?;
+    Some(if end.is_empty() { "HEAD" } else { end })
+}
+
+fn nul_separated_paths(output: &str) -> impl Iterator<Item = &str> {
+    output.split('\0').filter(|path| !path.is_empty())
+}
+
+/// Parse a diff into changed files with absolute paths.
+fn changed_files_from_diff(diff: &str, base_path: &Path) -> Vec<ChangedFile> {
+    parse_diff(diff)
+        .into_iter()
+        .map(|file| ChangedFile {
+            path: base_path.join(file.path),
+            changes: file.changes,
+        })
+        .collect()
+}
+
+/// Read a diff from a file, or from stdin for `-`.
+fn read_diff(path: &Path) -> Result<String> {
+    let diff = if path.as_os_str() == "-" {
+        let mut diff = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut diff)
+            .context("Failed to read diff from stdin")?;
+        diff
+    } else {
+        std::fs::read(path)
+            .with_context(|| format!("Failed to read diff from `{}`", path.display()))?
+    };
+    Ok(String::from_utf8_lossy(&diff).into_owned())
+}
+
+fn affected(affected: AffectedCommand, cwd: PathBuf) -> Result<ExitCode> {
+    let project_path = affected
+        .project
+        .map_or_else(|| cwd.clone(), |project| cwd.join(project));
+    let workspace = Workspace::discover(&project_path)?;
+    let repository_root = find_repository_root(workspace.root());
+
+    let diff = match (&affected.base, &affected.diff) {
+        (Some(base), _) => git_diff(
+            repository_root.as_deref().unwrap_or(workspace.root()),
+            &["--merge-base", base],
+        )?,
+        (None, Some(path)) => read_diff(path)?,
+        (None, None) => {
+            if std::io::stdin().is_terminal() {
+                return Err(anyhow!(
+                    "No diff provided. Pipe a diff to stdin, or pass `--diff` or `--base`."
+                ));
+            }
+            read_diff(Path::new("-"))?
+        }
+    };
+
+    // Paths in git diffs are relative to the repository root.
+    let base_path = repository_root.as_deref().unwrap_or(&cwd);
+    let changed_files = changed_files_from_diff(&diff, base_path);
+    // Workspace paths are canonical.
+    let paths = affected
+        .paths
+        .iter()
+        .map(|path| {
+            cwd.join(path)
+                .canonicalize()
+                .with_context(|| format!("Failed to resolve `{}`", path.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let result = match affected.trace {
+        AffectedTrace::Dependencies => {
+            workspace.affected_in(changed_files.iter().map(|file| &file.path), &paths)
+        }
+        AffectedTrace::Imports => workspace.affected_by_imports_in(&changed_files, &paths),
+    };
+
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    match affected.output_format {
+        AffectedOutputFormat::Text => {
+            for package in &result.packages {
+                writeln!(stdout, "{}", package.name)?;
+            }
+        }
+        AffectedOutputFormat::Json => {
+            let packages: Vec<_> = result
+                .packages
+                .iter()
+                .map(|package| {
+                    serde_json::json!({
+                        "name": package.name,
+                        "path": package.path,
+                        "changed": package.changed,
+                        "affected_by": package.affected_by,
+                    })
+                })
+                .collect();
+            let mut output = serde_json::json!({
+                "workspace_root": workspace.root(),
+                "packages": packages,
+                "unowned_files": result.unowned_files,
+            });
+            if affected.trace == AffectedTrace::Imports {
+                output["changed_symbols"] = serde_json::json!(result.changed_symbols);
+            }
+            writeln!(stdout, "{}", serde_json::to_string_pretty(&output)?)?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Diff the given revisions, e.g. `["HEAD"]` for the working tree against `HEAD`, or
+/// `["--merge-base", base]` for the working tree against its merge base with `base`.
+fn git_diff(repository_root: &Path, revisions: &[&str]) -> Result<String> {
+    // Anything else starting with a dash would be read as an option by git.
+    if let Some(revision) = revisions
+        .iter()
+        .find(|revision| revision.starts_with('-') && **revision != "--merge-base")
+    {
+        return Err(anyhow!("Invalid git revision `{revision}`"));
+    }
+    let mut arguments = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--find-renames",
+        "--unified=0",
+    ];
+    arguments.extend(revisions);
+    arguments.push("--");
+    git(repository_root, &arguments)
+}
+
+/// Run git in `repository_root`, returning what it prints.
+fn git(repository_root: &Path, arguments: &[&str]) -> Result<String> {
+    let output = std::process::Command::new("git")
+        .args(arguments)
+        .current_dir(repository_root)
+        .output()
+        .with_context(|| format!("Failed to run `git {}`", arguments[0]))?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "`git {}` failed: {}",
+            arguments.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn check(check: CheckCommand, cwd: SystemPathBuf) -> Result<ExitCode> {
@@ -158,22 +446,25 @@ fn check(check: CheckCommand, cwd: SystemPathBuf) -> Result<ExitCode> {
     });
 
     let terminal_settings = db.project().settings(&db).terminal();
-    let display_config = DisplayDiagnosticConfig::new("py-checked-exceptions")
-        .format(terminal_settings.output_format.into())
+    let output_format = terminal_settings.output_format;
+    let display_config = DisplayDiagnosticConfig::new("ruff-extras")
         .color(colored::control::SHOULD_COLORIZE.should_colorize());
 
     let diagnostics_count = diagnostics.len();
     let mut stdout = printer.stream_for_details().lock();
-    for diagnostic in diagnostics {
-        if stdout.is_enabled() {
-            write!(stdout, "{}", diagnostic.display(&db, &display_config))?;
-        }
+    // Formats for other programs to read are written even when there is nothing to report.
+    let is_written = !diagnostics.is_empty() || !output_format.is_human_readable();
+    if is_written && stdout.is_enabled() {
+        let displayed = output_format.display(&db, &display_config, &diagnostics);
+        write!(stdout, "{displayed}")?;
     }
-    if matches!(analysis_gaps, Some(AnalysisGapOutput::Full)) && stdout.is_enabled() {
-        for gap in &gaps {
-            let diagnostic = Diagnostic::from(gap);
-            write!(stdout, "{}", diagnostic.display(&db, &display_config))?;
-        }
+    if matches!(analysis_gaps, Some(AnalysisGapOutput::Full))
+        && !gaps.is_empty()
+        && stdout.is_enabled()
+    {
+        let gaps: Vec<_> = gaps.iter().map(Diagnostic::from).collect();
+        let displayed = output_format.display(&db, &display_config, &gaps);
+        write!(stdout, "{displayed}")?;
     }
     drop(stdout);
 

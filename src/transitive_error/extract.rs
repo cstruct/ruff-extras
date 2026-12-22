@@ -1,3 +1,7 @@
+// The functions `salsa::tracked` generates for `extract_analysis` take all of its arguments, and
+// an `allow` on the function does not reach them.
+#![allow(clippy::too_many_arguments)]
+
 use ruff_db::{files::File, parsed::parsed_module};
 use ruff_python_ast::{ExceptHandler, Expr, ExprName, ExprTuple, Stmt};
 use ruff_text_size::{Ranged, TextRange};
@@ -48,6 +52,7 @@ fn extract_errors_cycle_fn<'db>(
 fn extract_errors_initial<'db>(
     _db: &'db dyn Db,
     _id: salsa::Id,
+    _previous: Option<&FunctionAnalysis>,
     _expr_file: File,
     _expr_range: TextRange,
     _definition_file: File,
@@ -360,7 +365,7 @@ fn class_attribute_definitions<'db>(
                     .map(|function| {
                         ResolvedDefinition::Definition(
                             semantic_index(db, definition.program_file(db))
-                                .expect_single_definition(function),
+                                .expect_single_definition(db, function),
                         )
                     })
                     .collect::<Vec<_>>()

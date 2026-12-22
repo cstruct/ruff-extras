@@ -1,0 +1,10 @@
+[project]
+name = "worker"
+version = "0.1.0"
+
+[dependency-groups]
+lint = ["ruff"]
+dev = ["core", { include-group = "lint" }]
+
+[tool.uv.sources]
+core = { workspace = true }

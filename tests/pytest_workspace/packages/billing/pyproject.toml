@@ -1,0 +1,7 @@
+[project]
+name = "billing"
+version = "0.1.0"
+dependencies = ["shop"]
+
+[tool.uv.sources]
+shop = { workspace = true }

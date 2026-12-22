@@ -19,6 +19,7 @@ use crate::transitive_error::call_stack::CallStack;
 use crate::transitive_error::capture_stack::ExceptionCaptureStack;
 use crate::transitive_error::visitor::get_transitive_analysis;
 
+pub mod affected;
 mod docstring;
 mod extension;
 mod module;

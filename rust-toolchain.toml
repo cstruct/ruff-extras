@@ -1,0 +1,5 @@
+# Nightly is required by #![feature(extend_one)], and ruff needs Rust 1.98 or later.
+# mise and the CI workflows read the toolchain from here.
+[toolchain]
+channel = "nightly-2026-12-22"
+components = ["rustfmt", "clippy"]

@@ -1,8 +1,8 @@
 use std::{io::ErrorKind, sync::Arc};
 
 use anyhow::{Context, Result};
-use py_checked_exceptions::{AnalysisExtension, ContextManagerEffectRule, Entrypoint};
 use ruff_db::system::{System, SystemPath, SystemPathBuf};
+use ruff_extras::{AnalysisExtension, ContextManagerEffectRule, Entrypoint};
 use ruff_ranged_value::ValueSource;
 use serde::Deserialize;
 use ty_project::metadata::Options;
@@ -92,8 +92,8 @@ struct PyProject {
 
 #[derive(Debug, Default, Deserialize)]
 struct Tool {
-    #[serde(rename = "py-checked-exceptions")]
-    py_checked_exceptions: Option<ProjectConfig>,
+    #[serde(rename = "ruff-extras")]
+    ruff_extras: Option<ProjectConfig>,
 }
 
 pub(crate) struct LoadedProjectConfig {
@@ -123,7 +123,7 @@ pub(crate) fn load_project_config(
         .with_context(|| format!("Failed to parse configuration from `{path}`"))?;
     let config = pyproject
         .tool
-        .and_then(|tool| tool.py_checked_exceptions)
+        .and_then(|tool| tool.ruff_extras)
         .unwrap_or_default();
     Ok(LoadedProjectConfig { config, path })
 }
@@ -131,7 +131,7 @@ pub(crate) fn load_project_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use py_checked_exceptions::ContextManagerEffect;
+    use ruff_extras::ContextManagerEffect;
 
     #[test]
     fn parses_pyproject_configuration() {
@@ -143,7 +143,7 @@ mod tests {
                 [tool.other]
                 value = true
 
-                [tool.py-checked-exceptions]
+                [tool.ruff-extras]
                 target-exceptions = ["example.BaseError"]
                 extensions = ["fastapi"]
                 entrypoints = ["fastapi:route"]
@@ -156,19 +156,19 @@ mod tests {
                 respect-ignore-files = false
                 exclude = ["generated", "tests/fixtures/**"]
 
-                [[tool.py-checked-exceptions.context-manager-effects]]
+                [[tool.ruff-extras.context-manager-effects]]
                 function = "example.suppress_error"
                 exception-parameter = "error_type"
                 effect = "optional"
 
-                [[tool.py-checked-exceptions.context-manager-effects]]
+                [[tool.ruff-extras.context-manager-effects]]
                 function = "example.suppress_error"
                 exception-parameter = "error_type"
                 effect = "suppress"
             "#,
         )
         .unwrap();
-        let config = pyproject.tool.unwrap().py_checked_exceptions.unwrap();
+        let config = pyproject.tool.unwrap().ruff_extras.unwrap();
 
         assert_eq!(
             config.target_exceptions,
@@ -202,7 +202,7 @@ mod tests {
     fn rejects_unknown_configuration_fields() {
         let error = toml::from_str::<PyProject>(
             r#"
-                [tool.py-checked-exceptions]
+                [tool.ruff-extras]
                 target-exception = ["example.BaseError"]
             "#,
         )

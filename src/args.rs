@@ -8,12 +8,12 @@ use ty_project::metadata::{
 };
 
 use crate::logging::Verbosity;
-use py_checked_exceptions::{AnalysisExtension, Entrypoint};
+use ruff_extras::{AnalysisExtension, Entrypoint};
 
 #[derive(Debug, Parser)]
 #[command(
     author,
-    name = "py-checked-exceptions",
+    name = "ruff-extras",
     about = "Static-analysize tool for making sure you document your exceptions."
 )]
 pub struct Cli {
@@ -26,6 +26,105 @@ pub struct Cli {
 pub(crate) enum Command {
     /// Check a project for errors documenting errors.
     Check(CheckCommand),
+    /// List the uv workspace packages affected by a diff, including transitive dependents.
+    Affected(AffectedCommand),
+    /// List the pytest tests affected by a change: tests that changed, and tests depending on
+    /// changed code.
+    AffectedTests(AffectedTestsCommand),
+}
+
+#[derive(Debug, Parser)]
+pub(crate) struct AffectedTestsCommand {
+    /// The git revision or range to take changes from [default: HEAD].
+    ///
+    /// A single revision, such as `HEAD` or `main`, is compared with the working tree, which
+    /// includes uncommitted changes and untracked files. A range compares two commits:
+    /// `main..HEAD`, or `main...HEAD` to compare with the merge base. Line numbers are taken
+    /// from the files on disk, so files that differ from the end of a range are treated as
+    /// changed entirely.
+    #[arg(value_name = "REVISION", conflicts_with_all = ["base", "diff"])]
+    pub(crate) revision: Option<String>,
+
+    /// Compare the working tree with the merge base of the given git ref.
+    #[arg(long, value_name = "REF", conflicts_with = "diff")]
+    pub(crate) base: Option<String>,
+
+    /// Read the changes from a diff in a file instead of from git (`-` reads from stdin).
+    ///
+    /// Accepts unified diffs, such as the output of `git diff`, and lists of paths, such as the
+    /// output of `git diff --name-only`. Paths are resolved relative to the git repository root.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) diff: Option<std::path::PathBuf>,
+
+    /// A directory inside the project or uv workspace [default: the current working directory].
+    #[arg(long, value_name = "PROJECT")]
+    pub(crate) project: Option<std::path::PathBuf>,
+
+    /// The format to print affected tests in.
+    #[arg(long, value_name = "FORMAT", default_value = "text")]
+    pub(crate) output_format: AffectedTestsOutputFormat,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum AffectedTestsOutputFormat {
+    /// Print pytest node IDs, one per line. Files and classes are printed instead of their
+    /// tests when all of them are affected.
+    Text,
+    /// Print each affected test and the reason it is affected as JSON.
+    Json,
+}
+
+#[derive(Debug, Parser)]
+pub(crate) struct AffectedCommand {
+    /// Only list the packages affected through these files or directories [default: all
+    /// packages].
+    ///
+    /// When following dependencies, these are the packages inside a directory and the package
+    /// a file or directory belongs to. With `--trace imports`, a package is only affected by
+    /// what its code in these paths reaches, and by changes to its files in them.
+    #[arg(value_name = "PATH")]
+    pub(crate) paths: Vec<std::path::PathBuf>,
+
+    /// Read the diff from a file instead of stdin (`-` reads from stdin).
+    ///
+    /// Accepts unified diffs, such as the output of `git diff`, and lists of paths, such as the
+    /// output of `git diff --name-only`. Paths are resolved relative to the git repository root.
+    #[arg(long, value_name = "PATH", conflicts_with = "base")]
+    pub(crate) diff: Option<std::path::PathBuf>,
+
+    /// Compute the diff against the merge base of the given git ref and the working tree.
+    #[arg(long, value_name = "REF")]
+    pub(crate) base: Option<String>,
+
+    /// A directory inside the uv workspace [default: the current working directory].
+    #[arg(long, value_name = "PROJECT")]
+    pub(crate) project: Option<std::path::PathBuf>,
+
+    /// How changes propagate between packages.
+    #[arg(long, value_name = "MODE", default_value = "dependencies")]
+    pub(crate) trace: AffectedTrace,
+
+    /// The format to print affected packages in.
+    #[arg(long, value_name = "FORMAT", default_value = "text")]
+    pub(crate) output_format: AffectedOutputFormat,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum AffectedTrace {
+    /// Follow dependencies declared in `pyproject.toml`: any change to a package affects every
+    /// package depending on it.
+    Dependencies,
+    /// Follow imports in Python code: a package is affected when its code reaches a changed
+    /// top-level symbol.
+    Imports,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum AffectedOutputFormat {
+    /// Print affected package names, one per line.
+    Text,
+    /// Print affected packages and the reason they are affected as JSON.
+    Json,
 }
 
 #[derive(Debug, Parser)]
@@ -61,18 +160,18 @@ pub(crate) struct CheckCommand {
 
     /// Path to the Python environment.
     ///
-    /// py-checked-exceptions uses the Python environment to resolve type information and third-party dependencies.
+    /// ruff-extras uses the Python environment to resolve type information and third-party dependencies.
     ///
-    /// If not specified, py-checked-exceptions will attempt to infer it from the `VIRTUAL_ENV` or `CONDA_PREFIX`
+    /// If not specified, ruff-extras will attempt to infer it from the `VIRTUAL_ENV` or `CONDA_PREFIX`
     /// environment variables, or discover a `.venv` directory in the project root or working
     /// directory.
     ///
-    /// If a path to a Python interpreter is provided, e.g., `.venv/bin/python3`, py-checked-exceptions will attempt to
+    /// If a path to a Python interpreter is provided, e.g., `.venv/bin/python3`, ruff-extras will attempt to
     /// find an environment two directories up from the interpreter's path, e.g., `.venv`. At this
-    /// time, py-checked-exceptions does not invoke the interpreter to determine the location of the environment. This
-    /// means that py-checked-exceptions will not resolve dynamic executables such as a shim.
+    /// time, ruff-extras does not invoke the interpreter to determine the location of the environment. This
+    /// means that ruff-extras will not resolve dynamic executables such as a shim.
     ///
-    /// py-checked-exceptions will search in the resolved environment's `site-packages` directories for type
+    /// ruff-extras will search in the resolved environment's `site-packages` directories for type
     /// information and third-party imports.
     #[arg(long, value_name = "PATH")]
     pub(crate) python: Option<SystemPathBuf>,
@@ -251,53 +350,122 @@ pub(crate) enum TerminalColor {
 mod tests {
     use clap::Parser;
 
-    use super::{AnalysisExtension, AnalysisGapOutput, Cli, Command, Entrypoint};
+    use super::{
+        AffectedOutputFormat, AnalysisExtension, AnalysisGapOutput, Cli, Command, Entrypoint,
+    };
 
     #[test]
     fn analysis_gap_output_is_opt_in() {
-        let cli = Cli::try_parse_from(["py-checked-exceptions", "check"]).unwrap();
-        let Command::Check(check) = cli.command;
+        let cli = Cli::try_parse_from(["ruff-extras", "check"]).unwrap();
+        let Command::Check(check) = cli.command else {
+            panic!("expected check command");
+        };
         assert_eq!(check.analysis_gaps, None);
     }
 
     #[test]
     fn analysis_gap_output_defaults_to_summary() {
-        let cli = Cli::try_parse_from(["py-checked-exceptions", "check", "--show-analysis-gaps"])
-            .unwrap();
-        let Command::Check(check) = cli.command;
+        let cli = Cli::try_parse_from(["ruff-extras", "check", "--show-analysis-gaps"]).unwrap();
+        let Command::Check(check) = cli.command else {
+            panic!("expected check command");
+        };
         assert_eq!(check.analysis_gaps, Some(AnalysisGapOutput::Summary));
     }
 
     #[test]
     fn analysis_gap_output_accepts_full() {
-        let cli = Cli::try_parse_from([
-            "py-checked-exceptions",
-            "check",
-            "--show-analysis-gaps=full",
-        ])
-        .unwrap();
-        let Command::Check(check) = cli.command;
+        let cli =
+            Cli::try_parse_from(["ruff-extras", "check", "--show-analysis-gaps=full"]).unwrap();
+        let Command::Check(check) = cli.command else {
+            panic!("expected check command");
+        };
         assert_eq!(check.analysis_gaps, Some(AnalysisGapOutput::Full));
     }
 
     #[test]
     fn accepts_fastapi_extension() {
-        let cli = Cli::try_parse_from(["py-checked-exceptions", "check", "--extension", "fastapi"])
-            .unwrap();
-        let Command::Check(check) = cli.command;
+        let cli = Cli::try_parse_from(["ruff-extras", "check", "--extension", "fastapi"]).unwrap();
+        let Command::Check(check) = cli.command else {
+            panic!("expected check command");
+        };
         assert_eq!(check.extensions, vec![AnalysisExtension::Fastapi]);
     }
 
     #[test]
     fn accepts_fastapi_route_entrypoint() {
+        let cli =
+            Cli::try_parse_from(["ruff-extras", "check", "--entrypoint", "fastapi:route"]).unwrap();
+        let Command::Check(check) = cli.command else {
+            panic!("expected check command");
+        };
+        assert_eq!(check.entrypoints, vec![Entrypoint::FastapiRoute]);
+    }
+
+    #[test]
+    fn affected_reads_base_and_format() {
         let cli = Cli::try_parse_from([
-            "py-checked-exceptions",
-            "check",
-            "--entrypoint",
-            "fastapi:route",
+            "ruff-extras",
+            "affected",
+            "--base",
+            "origin/main",
+            "--output-format",
+            "json",
         ])
         .unwrap();
-        let Command::Check(check) = cli.command;
-        assert_eq!(check.entrypoints, vec![Entrypoint::FastapiRoute]);
+        let Command::Affected(affected) = cli.command else {
+            panic!("expected affected command");
+        };
+        assert_eq!(affected.base.as_deref(), Some("origin/main"));
+        assert_eq!(affected.output_format, AffectedOutputFormat::Json);
+    }
+
+    #[test]
+    fn affected_tests_reads_revision() {
+        let cli = Cli::try_parse_from(["ruff-extras", "affected-tests", "main...HEAD"]).unwrap();
+        let Command::AffectedTests(affected) = cli.command else {
+            panic!("expected affected-tests command");
+        };
+        assert_eq!(affected.revision.as_deref(), Some("main...HEAD"));
+        assert_eq!(affected.base, None);
+    }
+
+    #[test]
+    fn affected_tests_rejects_conflicting_sources() {
+        for arguments in [
+            ["main", "--base", "main"],
+            ["main", "--diff", "-"],
+            ["--base", "main", "--diff=-"],
+        ] {
+            let arguments = ["ruff-extras", "affected-tests"]
+                .into_iter()
+                .chain(arguments);
+            assert!(Cli::try_parse_from(arguments).is_err());
+        }
+    }
+
+    #[test]
+    fn affected_reads_paths() {
+        let cli = Cli::try_parse_from([
+            "ruff-extras",
+            "affected",
+            "--trace",
+            "imports",
+            "apps/api/",
+            "packages/core/src/core/math.py",
+        ])
+        .unwrap();
+        let Command::Affected(affected) = cli.command else {
+            panic!("expected affected command");
+        };
+        assert_eq!(affected.trace, super::AffectedTrace::Imports);
+        assert_eq!(affected.paths.len(), 2);
+    }
+
+    #[test]
+    fn affected_rejects_diff_with_base() {
+        assert!(
+            Cli::try_parse_from(["ruff-extras", "affected", "--diff", "-", "--base", "main"])
+                .is_err()
+        );
     }
 }

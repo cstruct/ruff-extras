@@ -2,7 +2,7 @@ use std::{path::PathBuf, process::Command, process::Output};
 
 fn run_check(arguments: &[&str]) -> Output {
     let project = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/config_project");
-    Command::new(env!("CARGO_BIN_EXE_py-checked-exceptions"))
+    Command::new(env!("CARGO_BIN_EXE_ruff-extras"))
         .arg("check")
         .args(arguments)
         .current_dir(project)

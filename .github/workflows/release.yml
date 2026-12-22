@@ -14,8 +14,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
-  # Keep in sync with ci.yml.
-  RUSTUP_TOOLCHAIN: nightly-2026-04-11
 
 jobs:
   validate:
@@ -81,8 +79,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET" --no-self-update
+      # The tools in mise.toml, with the Rust toolchain pinned in rust-toolchain.toml.
+      - name: Install tools
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache: false
+
+      - name: Install the Rust target
+        run: rustup target add "$TARGET"
 
       - name: Cache Cargo dependencies and build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -91,26 +95,26 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: release-${{ matrix.os }}-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          key: release-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
-            release-${{ matrix.os }}-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-
+            release-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Build release binary
-        run: cargo build --locked --release --bin py-checked-exceptions --target "$TARGET"
+        run: cargo build --locked --release --bin ruff-extras --target "$TARGET"
 
       - name: Smoke test release binary
-        run: '"target/$TARGET/release/py-checked-exceptions" --help'
+        run: '"target/$TARGET/release/ruff-extras" --help'
 
       - name: Stage archive contents
         run: |
-          archive="py-checked-exceptions-$TAG_NAME-$TARGET"
+          archive="ruff-extras-$TAG_NAME-$TARGET"
           mkdir -p "dist/$archive"
-          cp "target/$TARGET/release/py-checked-exceptions" "dist/$archive/"
+          cp "target/$TARGET/release/ruff-extras" "dist/$archive/"
           cp README.md LICENSE "dist/$archive/"
 
       - name: Package binary
         run: |
-          archive="py-checked-exceptions-$TAG_NAME-$TARGET"
+          archive="ruff-extras-$TAG_NAME-$TARGET"
           tar -czf "dist/$archive.tar.gz" -C dist "$archive"
 
       - name: Upload release archive

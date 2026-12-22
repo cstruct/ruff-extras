@@ -1,0 +1,7 @@
+[project]
+name = "api"
+version = "0.1.0"
+dependencies = ["utils-lib", "requests>=2"]
+
+[tool.uv.sources]
+utils-lib = { workspace = true }

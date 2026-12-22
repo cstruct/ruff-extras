@@ -1,0 +1,85 @@
+[settings]
+# Rust is pinned in rust-toolchain.toml, which rustup and CI read too.
+idiomatic_version_file_enable_tools = ["rust"]
+
+[tools]
+# Runs the git hooks in prek.toml.
+prek = "0.6"
+
+[tasks.fmt]
+description = "Format the code"
+run = "cargo fmt --all"
+
+[tasks.lint]
+description = "Check formatting and run Clippy, with warnings as errors"
+run = [
+    "cargo fmt --all -- --check",
+    "cargo clippy --locked --all-targets --all-features -- -D warnings",
+]
+
+[tasks.test]
+description = "Run the tests"
+run = "cargo test --locked --all-features"
+
+[tasks.check]
+description = "Run what CI runs: formatting, Clippy and the tests"
+run = [
+    "cargo fmt --all -- --check",
+    "cargo clippy --locked --all-targets --all-features -- -D warnings",
+    "cargo test --locked --all-features",
+]
+
+[tasks.install]
+description = "Install ruff-extras from this checkout"
+run = "cargo install --path . --locked"
+
+[tasks."release:bump"]
+description = "Set the release version, and commit it on the current branch, or from main on a release branch with a pull request of its own"
+usage = 'arg "<version>" help="The new version, such as 0.2.0 or 0.2.0-rc.1"'
+run = '''
+set -eu
+version=${usage_version?}
+echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "Not a version: $version" >&2; exit 1; }
+# The release commit should hold only the bump.
+test -z "$(git status --porcelain)" || { echo "The working tree has uncommitted changes" >&2; git status --short >&2; exit 1; }
+test "$(grep -c '^version = ' Cargo.toml)" = 1
+test "$(perl -ne 'print $1 if /^version = "(.*)"$/' Cargo.toml)" != "$version" || { echo "The version is $version already" >&2; exit 1; }
+current=$(git branch --show-current)
+test -n "$current" || { echo "Not on a branch" >&2; exit 1; }
+# main takes changes only through pull requests, so on main the bump goes on a
+# branch and pull request of its own. On any other branch it is committed
+# there, to be merged with the rest of that branch's pull request.
+if test "$current" = main; then
+  git pull -q --ff-only
+  branch=release/v$version
+  git switch -q -c "$branch"
+fi
+# The version of the package, and the lock recording it.
+perl -pi -e "s/^version = \"[^\"]*\"/version = \"$version\"/" Cargo.toml
+cargo update -q --workspace
+git commit -q -am "Release $version"
+if test "$current" = main; then
+  git push -q -u origin "$branch"
+  gh pr create --base main --head "$branch" --title "Release $version" \
+    --body "Sets the version to $version. Once this is merged, run mise run release:tag on main to tag it, which starts the release."
+  git switch -q main
+fi
+'''
+
+[tasks."release:tag"]
+description = "Tag main's merged release commit with its version and push the tag, which starts the release"
+run = '''
+set -eu
+test -z "$(git status --porcelain)" || { echo "The working tree has uncommitted changes" >&2; git status --short >&2; exit 1; }
+test "$(git branch --show-current)" = main || { echo "Not on main" >&2; exit 1; }
+git pull -q --ff-only
+version=$(perl -ne 'print $1 if /^version = "(.*)"$/' Cargo.toml)
+# Until the release pull request is merged, main still has the last release's
+# version, which is already tagged.
+if git ls-remote -q --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+  echo "v$version is already tagged; merge the release pull request first" >&2
+  exit 1
+fi
+git tag -a "v$version" -m "ruff-extras $version"
+git push origin "v$version"
+'''

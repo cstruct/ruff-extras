@@ -1,0 +1,7 @@
+[project]
+name = "apps"
+version = "0.1.0"
+dependencies = ["fastapi", "httpx"]
+
+[tool.pytest.ini_options]
+python_files = ["*_tests/*.py"]
