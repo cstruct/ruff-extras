@@ -1,14 +1,17 @@
 # Contributing
 
 The tools the project needs are managed with [mise](https://mise.jdx.dev): the Rust toolchain
-and [hk](https://hk.jdx.dev), which runs the git hooks. Install them and the hooks with:
+and [prek](https://prek.j178.dev), which runs the git hooks in `prek.toml`. Install them and
+the hooks with:
 
 ```bash
 mise install
-hk install
+prek install
 ```
 
-The hooks make sure all commits pass linting and tests. The same checks are tasks of mise:
+The hooks format the code, run Clippy and run the tests before each commit and push that
+changes Rust code, the manifest, the lock or the toolchain. A commit is stopped when
+formatting changed files, to stage them again. The same checks are tasks of mise:
 
 | Task | What it does |
 | --- | --- |
