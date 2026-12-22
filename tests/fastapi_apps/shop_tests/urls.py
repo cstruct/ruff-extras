@@ -61,3 +61,19 @@ def test_not_a_fixture(client):
 @pytest.mark.parametrize("session", [lf("base_client")])
 async def test_lazy_fixture(session):
     assert (await session.get("/items/1/stock")).json() == 2
+
+
+def built(*segments):
+    return "/".join(["", *segments])
+
+
+async def test_asserted_start(base_client):
+    path = built("items", "1", "price")
+    assert path.startswith("/items/1/pr")
+    assert (await base_client.get(path)).json() == 1
+
+
+async def test_asserted_equal(base_client):
+    path = built("items", "1", "stock")
+    assert path == "/items/1/stock"
+    assert (await base_client.get(path)).json() == 2

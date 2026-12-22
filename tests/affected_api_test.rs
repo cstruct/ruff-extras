@@ -566,6 +566,20 @@ fn parametrized_arguments_given_as_lazy_fixtures_are_those_fixtures() {
 }
 
 #[test]
+fn asserts_tell_what_a_url_that_is_put_together_may_be() {
+    // `path = built("items", "1", "price")` is not known, and
+    // `assert path.startswith("/items/1/pr")` tells how it starts.
+    let start = "test_asserted_start".to_string();
+    assert!(url_tests(33).contains(&start));
+    assert!(!url_tests(38).contains(&start));
+    assert!(!url_tests(28).contains(&start));
+    // `assert path == "/items/1/stock"`
+    let equal = "test_asserted_equal".to_string();
+    assert!(url_tests(38).contains(&equal));
+    assert!(!url_tests(33).contains(&equal));
+}
+
+#[test]
 fn parametrized_arguments_are_not_fixtures() {
     // `test_not_a_fixture` is given `client` by `parametrize`, so it does not use the
     // fixture of that name, which requests `POST /login`.
@@ -647,7 +661,7 @@ fn methods_of_client_classes_affect_the_tests_calling_them() {
     let (result, node_ids) = affected_by_line("fastapi_apps", "lib/testing.py", 14);
     // The method is part of the class, which every test with a client depends on. That is
     // all tests but `test_not_a_fixture`.
-    assert_eq!(node_ids.len(), 14);
+    assert_eq!(node_ids.len(), 16);
     assert!(
         node_ids
             .iter()

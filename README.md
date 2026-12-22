@@ -477,6 +477,21 @@ def test_read_item(client):
   path segment. Absolute URLs to other hosts than the test
   server are skipped.
 
+An assert tells what a URL is when the code putting it together does not, such as a URL
+taken from a response:
+
+```python
+launch = urlsplit(response.json()["launchUrl"])
+assert launch.path.startswith("/v1/launch")
+await client.get(f"{launch.path}?{launch.query}")    # matches the routes under /v1/launch
+```
+
+`assert name.startswith("/a")` (also with a tuple of strings), `assert name == "/a"` and
+`assert name in ("/a", "/b")` are read, for a name or an attribute like `launch.path`, and
+apply to the whole function. A test passes only when its asserts hold, so the URL is what
+they say wherever the test passes. Only asserts that are always reached count: those at the
+top level of the function or in a `with` block, about a name that is assigned once.
+
 A client is tied to the application it is created with, when that is an application at the top
 level of a module, also of a class deriving from `FastAPI`. Its requests then only match the
 routes of that application, so services with the same paths are kept apart. Routes registered

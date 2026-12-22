@@ -86,6 +86,8 @@ enum Part {
     },
     /// One of a number of strings, as the variable of a loop over a list of strings is.
     OneOf(Vec<Vec<Part>>),
+    /// The rest of a string that is known to start with what is before, whatever follows.
+    Rest,
     /// A value that is not known.
     Wildcard,
 }
@@ -476,6 +478,8 @@ struct StringNames<'a> {
     /// The lists of strings held by local names, and by names of the module.
     lists: &'a HashMap<String, Vec<Vec<Part>>>,
     module_lists: &'a HashMap<String, Vec<Vec<Part>>>,
+    /// What asserts tell about the strings names and attributes hold.
+    asserted: &'a HashMap<DottedName, Vec<Vec<Part>>>,
 }
 
 /// The pieces of a string expression at the top level of a module.
@@ -488,12 +492,20 @@ fn constant_parts(expr: &Expr) -> Vec<Part> {
             locals: &HashSet::new(),
             lists: &HashMap::new(),
             module_lists: &HashMap::new(),
+            asserted: &HashMap::new(),
         },
     )
 }
 
 /// The pieces of a string expression.
 fn string_parts(expr: &Expr, names: StringNames) -> Vec<Part> {
+    // An assert tells what the name or attribute holds.
+    if let Some(strings) = attribute_path(expr).and_then(|name| names.asserted.get(&name)) {
+        return match strings.as_slice() {
+            [string] => string.clone(),
+            strings => vec![Part::OneOf(strings.to_vec())],
+        };
+    }
     match expr {
         Expr::StringLiteral(string) => vec![Part::Literal(string.value.to_str().to_string())],
         Expr::FString(fstring) => {
@@ -775,6 +787,7 @@ fn router_from_call(call: &ExprCall, hidden: &HashSet<String>) -> Option<Router>
                     locals: hidden,
                     lists: &HashMap::new(),
                     module_lists: &HashMap::new(),
+                    asserted: &HashMap::new(),
                 },
             )
         })
@@ -961,6 +974,126 @@ impl LoopedNames {
     }
 }
 
+/// Finds what the asserts of a function tell about the strings its names and attributes
+/// hold: `assert path.startswith("/items")`, `assert path == "/items"` and
+/// `assert path in ("/items", "/health")`. A test passes only when its asserts hold, so the
+/// strings are what the asserts say wherever the test passes.
+///
+/// Only asserts that are reached whenever the function runs to its end are read: those at
+/// its top level and in `with` blocks, and not those in branches, loops or nested functions.
+#[derive(Default)]
+struct Asserted {
+    strings: HashMap<DottedName, Vec<Vec<Part>>>,
+    assignments: HashMap<String, usize>,
+    /// How many branches, loops and definitions the statement being read is in.
+    nesting: usize,
+}
+
+impl<'ast> Visitor<'ast> for Asserted {
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        match stmt {
+            Stmt::Assert(assert) if self.nesting == 0 => {
+                if let Some((name, strings)) = Self::read(&assert.test) {
+                    self.strings.entry(name).or_insert(strings);
+                }
+                visitor::walk_stmt(self, stmt);
+            }
+            Stmt::Assert(_) | Stmt::With(_) => visitor::walk_stmt(self, stmt),
+            Stmt::If(_)
+            | Stmt::For(_)
+            | Stmt::While(_)
+            | Stmt::Try(_)
+            | Stmt::Match(_)
+            | Stmt::FunctionDef(_)
+            | Stmt::ClassDef(_) => {
+                self.nesting += 1;
+                visitor::walk_stmt(self, stmt);
+                self.nesting -= 1;
+            }
+            _ => visitor::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if let Expr::Name(name) = expr
+            && name.ctx != ExprContext::Load
+        {
+            *self.assignments.entry(name.id.to_string()).or_default() += 1;
+        }
+        visitor::walk_expr(self, expr);
+    }
+}
+
+impl Asserted {
+    /// The name or attribute `test` is about, and the strings it tells it may be.
+    fn read(test: &Expr) -> Option<(DottedName, Vec<Vec<Part>>)> {
+        let literals = |expr: &Expr| -> Option<Vec<String>> {
+            match expr {
+                Expr::Tuple(ExprTuple { elts, .. }) | Expr::List(ExprList { elts, .. }) => {
+                    elts.iter().map(string_literal).collect()
+                }
+                Expr::Set(set) => set.elts.iter().map(string_literal).collect(),
+                expr => Some(vec![string_literal(expr)?]),
+            }
+        };
+        match test {
+            // `path.startswith("/items")`, also with a tuple of strings.
+            Expr::Call(call) => {
+                let Expr::Attribute(method) = &*call.func else {
+                    return None;
+                };
+                let [start] = &*call.arguments.args else {
+                    return None;
+                };
+                if method.attr.as_str() != "startswith" || !call.arguments.keywords.is_empty() {
+                    return None;
+                }
+                let strings = literals(start)?
+                    .into_iter()
+                    .map(|start| vec![Part::Literal(start), Part::Rest])
+                    .collect();
+                Some((attribute_path(&method.value)?, strings))
+            }
+            Expr::Compare(compare) => {
+                let ([operator], [left, right]) = (&*compare.ops, &*compare.operands) else {
+                    return None;
+                };
+                let literal = |string: String| vec![Part::Literal(string)];
+                match operator {
+                    // `path == "/items"`, either way around.
+                    ruff_python_ast::CmpOp::Eq => {
+                        let (name, string) = match (string_literal(left), string_literal(right)) {
+                            (None, Some(string)) => (left, string),
+                            (Some(string), None) => (right, string),
+                            _ => return None,
+                        };
+                        Some((attribute_path(name)?, vec![literal(string)]))
+                    }
+                    // `path in ("/items", "/health")`
+                    ruff_python_ast::CmpOp::In if !right.is_string_literal_expr() => {
+                        let strings = literals(right)?.into_iter().map(literal).collect();
+                        Some((attribute_path(left)?, strings))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// What the asserts in `body` tell. Names assigned more than once are left out, as an
+    /// assert only tells what they hold where it is.
+    fn of(body: &[Stmt]) -> HashMap<DottedName, Vec<Vec<Part>>> {
+        let mut asserted = Self::default();
+        asserted.visit_body(body);
+        let assignments = asserted.assignments;
+        asserted
+            .strings
+            .retain(|(name, _), _| assignments.get(name).is_none_or(|count| *count <= 1));
+        asserted.strings
+    }
+}
+
 /// Searches the code of a scope for routes, clients and requests.
 struct Scanner<'i> {
     info: &'i mut ApiInfo,
@@ -973,6 +1106,8 @@ struct Scanner<'i> {
     looped: HashSet<String>,
     /// Lists of strings assigned to those names.
     string_lists: HashMap<String, Vec<Vec<Part>>>,
+    /// What asserts tell about the strings names and attributes of the scope hold.
+    asserted: HashMap<DottedName, Vec<Vec<Part>>>,
     /// Dictionaries of methods sending requests assigned to those names, like
     /// `{"get": client.get, "post": client.post}`: the key, client and method of each.
     senders: HashMap<String, Vec<(String, ClientExpr, String)>>,
@@ -998,6 +1133,7 @@ impl Scanner<'_> {
                 locals: &self.scope.locals,
                 lists: &self.string_lists,
                 module_lists: &self.info.string_lists,
+                asserted: &self.asserted,
             },
         )
     }
@@ -2018,6 +2154,7 @@ impl ApiInfo {
             strings: HashMap::new(),
             looped: LoopedNames::of(body),
             string_lists: HashMap::new(),
+            asserted: HashMap::new(),
             senders: HashMap::new(),
             routers: HashMap::new(),
             is_class_body: false,
@@ -2233,6 +2370,7 @@ impl ApiInfo {
             strings: HashMap::new(),
             looped: LoopedNames::of(&function.body),
             string_lists: HashMap::new(),
+            asserted: Asserted::of(&function.body),
             senders: HashMap::new(),
             routers: HashMap::new(),
             is_class_body: false,
@@ -2270,6 +2408,7 @@ impl ApiInfo {
             strings: HashMap::new(),
             looped: HashSet::new(),
             string_lists: HashMap::new(),
+            asserted: HashMap::new(),
             senders: HashMap::new(),
             routers: HashMap::new(),
             is_class_body: true,
@@ -2406,6 +2545,9 @@ struct RoutePath {
 struct RequestPath {
     rooted: bool,
     segments: Vec<Option<String>>,
+    /// Whether the path only starts with the segments: the last of them is the start of a
+    /// segment, or `None` for one that may be missing, and any number of segments may follow.
+    open: bool,
 }
 
 fn route_segments(path: &str) -> Vec<Segment> {
@@ -2429,9 +2571,15 @@ fn route_segments(path: &str) -> Vec<Segment> {
 fn request_path(parts: &[Part], mut rooted: bool) -> Option<RequestPath> {
     // The characters of the URL, with `None` for each run of values that are not known.
     let mut url: Vec<Option<char>> = Vec::new();
+    let mut open = false;
     for part in parts {
         match part {
             Part::Literal(literal) => url.extend(literal.chars().map(Some)),
+            // Whatever follows the start of the URL that is known.
+            Part::Rest => {
+                open = true;
+                break;
+            }
             _ if url.last() == Some(&None) => {}
             _ => url.push(None),
         }
@@ -2479,7 +2627,25 @@ fn request_path(parts: &[Part], mut rooted: bool) -> Option<RequestPath> {
             segments.push(segment.iter().copied().collect::<Option<String>>());
         }
     }
-    Some(RequestPath { rooted, segments })
+    // The rest of a URL is part of its path unless the query has started.
+    open &= query == url.len();
+    if open && matches!(url.last(), None | Some(Some('/'))) {
+        // A new segment may follow, or none.
+        segments.push(None);
+    }
+    if open && segments.len() <= 1 && segments.first().is_none_or(Option::is_none) {
+        // Nothing of the path is known.
+        return Some(RequestPath {
+            rooted: false,
+            segments: Vec::new(),
+            open: false,
+        });
+    }
+    Some(RequestPath {
+        rooted,
+        segments,
+        open,
+    })
 }
 
 fn segment_matches(request: &Option<String>, route: &Segment) -> bool {
@@ -2500,6 +2666,23 @@ fn segments_match(request: &[Option<String>], route: &[Segment]) -> bool {
 /// Whether a request for `request` may be served by a route at `route`.
 fn path_matches(request: &RequestPath, route: &RoutePath) -> bool {
     let (requested, served) = (request.segments.as_slice(), route.segments.as_slice());
+    if request.open {
+        // The route has to start with the segments of the request. Paths that may start
+        // anywhere, and routes matching the rest of a path, are not told apart.
+        let is_compared = request.rooted && route.rooted && !served.contains(&Segment::Rest);
+        let Some((last, start)) = requested.split_last().filter(|_| is_compared) else {
+            return true;
+        };
+        if served.len() < start.len() || !segments_match(start, &served[..start.len()]) {
+            return false;
+        }
+        return match (last, served.get(start.len())) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(start), Some(Segment::Literal(literal))) => literal.starts_with(start.as_str()),
+            (Some(_), Some(_)) => true,
+        };
+    }
     if let Some(rest) = served.iter().position(|segment| *segment == Segment::Rest) {
         // The start of the route has to be somewhere in the request.
         let start = &served[..rest];
@@ -3588,7 +3771,7 @@ fn resolve(graph: &Graph, module: ModuleId, parts: &[Part], depth: usize, keep: 
     let mut resolved = Vec::new();
     for part in parts {
         match part {
-            Part::Literal(_) | Part::Wildcard => resolved.push(part.clone()),
+            Part::Literal(_) | Part::Wildcard | Part::Rest => resolved.push(part.clone()),
             Part::OneOf(options) => resolved.push(Part::OneOf(
                 options
                     .iter()
@@ -4256,8 +4439,9 @@ mod tests {
     use ruff_python_parser::parse_unchecked_source;
 
     use super::{
-        ClientClass, LoopedNames, Part, RequestPath, RoutePath, alternatives, client_class_name,
-        format_placeholders, method_matches, path_matches, request_path, route_segments,
+        Asserted, ClientClass, LoopedNames, Part, RequestPath, RoutePath, alternatives,
+        client_class_name, format_placeholders, method_matches, path_matches, request_path,
+        route_segments,
     };
 
     #[test]
@@ -4290,6 +4474,79 @@ send(passed)
     }
 
     #[test]
+    fn reads_what_asserts_tell_about_strings() {
+        let source = "\
+assert path.startswith('/items')
+assert response.url.path in ('/a', '/b')
+assert '/health' == health
+assert other.startswith(prefix)
+changed = first()
+changed = second()
+assert changed == '/changed'
+if condition:
+    assert maybe == '/maybe'
+with block():
+    assert inside == '/inside'
+";
+        let parsed = parse_unchecked_source(source, PySourceType::Python);
+        let mut asserted: Vec<_> = Asserted::of(&parsed.syntax().body).into_iter().collect();
+        asserted.sort_by(|a, b| a.0.cmp(&b.0));
+        let name = |name: &str| (name.to_string(), Vec::new());
+        assert_eq!(
+            asserted,
+            [
+                (name("health"), vec![vec![literal("/health")]]),
+                (name("inside"), vec![vec![literal("/inside")]]),
+                (name("path"), vec![vec![literal("/items"), Part::Rest]]),
+                (
+                    (
+                        "response".to_string(),
+                        vec!["url".to_string(), "path".to_string()]
+                    ),
+                    vec![vec![literal("/a")], vec![literal("/b")]]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_paths_that_start_with_what_is_known() {
+        let start = |start: &str| requested(&[literal(start), Part::Rest], true).unwrap();
+        assert_eq!(start("/items/pr"), "/items/pr...");
+        // A segment may follow, or none.
+        assert_eq!(start("/items/"), "/items/*...");
+        // The rest is in the query.
+        assert_eq!(start("/items?page="), "/items");
+        // Nothing is known of the path.
+        assert_eq!(start("/"), ".../");
+        assert_eq!(start(""), ".../");
+    }
+
+    #[test]
+    fn matches_routes_starting_with_the_request() {
+        let matches = |start: &str, route: &str| {
+            let request = request_path(&[literal(start), Part::Rest], true).unwrap();
+            let route = RoutePath {
+                rooted: true,
+                segments: route_segments(route),
+                app: None,
+            };
+            path_matches(&request, &route)
+        };
+        assert!(matches("/items/1/pr", "/items/{id}/price"));
+        assert!(!matches("/items/1/pr", "/items/{id}/stock"));
+        assert!(!matches("/items/1/pr", "/items/{id}"));
+        assert!(matches("/items", "/items/{id}/price"));
+        assert!(matches("/items", "/items"));
+        assert!(matches("/it", "/items"));
+        assert!(!matches("/items", "/health"));
+        // After a slash, the path may end or go on.
+        assert!(matches("/items/", "/items"));
+        assert!(matches("/items/", "/items/{id}/stock"));
+        assert!(!matches("/items/", "/health/items"));
+    }
+
+    #[test]
     fn chooses_one_of_the_strings_a_part_may_be() {
         let parts = [
             literal("/v1"),
@@ -4317,15 +4574,20 @@ send(passed)
     /// The path of a request, with `*` for segments that are not known and a leading `...`
     /// when the path may start anywhere.
     fn requested(parts: &[Part], rooted: bool) -> Option<String> {
-        let RequestPath { rooted, segments } = request_path(parts, rooted)?;
+        let RequestPath {
+            rooted,
+            segments,
+            open,
+        } = request_path(parts, rooted)?;
         let segments: Vec<_> = segments
             .iter()
             .map(|segment| segment.as_deref().unwrap_or("*"))
             .collect();
         Some(format!(
-            "{}/{}",
+            "{}/{}{}",
             if rooted { "" } else { "..." },
-            segments.join("/")
+            segments.join("/"),
+            if open { "..." } else { "" }
         ))
     }
 
@@ -4410,6 +4672,7 @@ send(passed)
                 .into_iter()
                 .map(|segment| segment.filter(|segment| segment != "\u{0}"))
                 .collect(),
+            open: false,
         };
         let (rooted, path) = read(route);
         path_matches(
