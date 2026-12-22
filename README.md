@@ -261,6 +261,57 @@ diff has no line information for it (lists of paths, deleted or renamed-away fil
 change to a member's `pyproject.toml` changes all of its modules. The JSON output lists the
 changed symbols under `changed_symbols`.
 
+#### Methods
+
+The methods of a class are symbols of their own, like `core.shapes:Circle.area`, so a change
+to one method does not affect everything using the class. Code does not reference a method by
+a name that can be looked up: it accesses an attribute of some value. So a method is reached
+by code that reaches both:
+
+- the class of the method, or a class deriving from it, and
+- an access of an attribute with the name of the method, on any value, anywhere in what the
+  code depends on.
+
+```python
+class Cart:
+    def add(self, price): ...     # reached by test_add
+    def total(self): ...          # reached by nothing here
+
+def test_add(cart):               # a fixture returning a Cart
+    cart.add(10)
+```
+
+The class is not looked up from the value the attribute is accessed on, so a call of `add` on
+anything reaches the `add` methods of all classes the code reaches. Attributes named by
+strings count as accessed: `getattr(value, "add")`, `monkeypatch.setattr(value, "add", ...)`,
+`patch.object(value, "add")`, `patch("package.module.Cart.add")` and `methodcaller("add")`.
+When the name is not known, as in `getattr(value, name)`, every method of the classes `value`
+may be an instance of is reached. Those are told from `self`, the annotation of a parameter,
+the return annotation of the function `value` is assigned from, or the class it is created
+from. Otherwise the methods of all classes the code reaches are. Reading fields, as in
+`getattr(value, field.name) for field in dataclasses.fields(value)`, reaches no methods.
+
+A method is part of its class instead, and affects everything using the class, when it may be
+called without being named in the workspace:
+
+- it has a name like `__init__` or `__eq__`
+- it has a decorator other than `staticmethod`, `classmethod`, `property`, `cached_property`,
+  `abstractmethod`, `override`, `overload`, `final`, `contextmanager`, `asynccontextmanager`,
+  `cache`, `lru_cache`, the `setter` of a property, or a function of the workspace that only
+  wraps the method: one that calls it, returns it or reads its attributes, like a decorator
+  running the method in a transaction. Other decorators may register the method to be called
+  later, like `@router.get("/")` or `@pytest.fixture`.
+- its class has a metaclass other than `ABCMeta`, or a decorator other than `dataclass`,
+  `final`, `runtime_checkable` or `total_ordering`
+- a class outside of the workspace is a base of its class, or of a class deriving from its
+  class: such a class may call the methods it expects, as `logging.Handler` calls `emit`.
+  `object`, `ABC`, `Generic` and `Protocol` are not taken to.
+- a test class derives from its class, as pytest calls the tests and fixtures it inherits
+- the class uses it by its plain name, as in `run = start`
+
+Removing a method changes its class. Classes defined inside functions or other classes are
+part of the definition containing them.
+
 Paths narrow the trace to the code inside them. A package is then only affected by what its
 modules in the paths reach, and by changes to its files in them, so a path can single out part
 of a package:
@@ -342,9 +393,11 @@ classes and of `unittest.TestCase` subclasses, in `test_*.py` and `*_test.py` fi
 `python_files`, `python_classes` and `python_functions` settings say. The settings are read
 from `pytest.ini`, `pyproject.toml`, `tox.ini` or `setup.cfg` in the directory of a package and
 in its parent directories up to the workspace root. Which of those pytest uses depends on where
-it is run, so a test is what any of them collects. Each test is traced on its own, so changing one method of a test class, or a function only some tests
-call, selects only those tests. Changing other code in a test class selects the whole class, as
-does a change reaching its base classes, whose tests it inherits.
+it is run, so a test is what any of them collects. Each test is traced on its own, so changing
+one method of a test class, or a function only some tests call, selects only those tests.
+Likewise, changing a [method](#methods) of a class selects the tests that reach a call of a
+method of that name, instead of all tests using the class. Changing other code in a test class
+selects the whole class, as does a change reaching its base classes, whose tests it inherits.
 
 Besides what it references, a test depends on:
 
@@ -453,7 +506,11 @@ range are treated as changed entirely, which selects more tests than necessary.
 Not everything a test depends on is visible in its code. These are not followed:
 
 - files that are not Python, such as test data, `uv.lock` and pytest configuration
-- names in strings, such as `mock.patch("package.module.name")`, and dynamic imports
+- names in strings, such as `mock.patch("package.module.name")`, and dynamic imports. Methods
+  named by strings are followed, see [Methods](#methods).
+- methods called by code outside of the workspace on a value it is passed, when the class of
+  the value does not derive from a class of that code: a library calling `write` on any
+  object given to it as a file
 - fixtures from installed plugins
 - requests sent by clients that are not created in the workspace, such as one provided by a
   fixture of an installed plugin, unless the parameter holding it is annotated as a client

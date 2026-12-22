@@ -9,6 +9,12 @@
 //!
 //! The statements touched by a diff mark their symbols as changed. A package is affected when any
 //! symbol or body reachable from its own modules is changed.
+//!
+//! The methods of a class are symbols of their own, named like `Class.method`. Code does not
+//! reference a method by a name that can be resolved: it accesses an attribute of some object.
+//! So a method is reached by code that reaches both its class and an access of an attribute
+//! with its name, anywhere in what the code depends on. Methods that may be called without
+//! being named are part of their class instead (see [`Graph::track_methods`]).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -22,6 +28,9 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 use super::fastapi::{self, ApiInfo};
 use super::pytest::{self, Collection, FixtureIndex, PytestInfo};
 use super::{AffectedPackage, AffectedPackages, ChangedFile, FileChanges, Workspace, is_in_paths};
+
+/// A dotted name, `name.a.b`, as the name and its attributes.
+type DottedName = (String, Vec<String>);
 
 pub(super) type ModuleId = usize;
 pub(super) type NodeId = usize;
@@ -82,6 +91,34 @@ enum Dependency {
     Symbol(String, String),
     /// `from module import *`
     Star(String),
+    /// An attribute accessed on something that is not a name, such as `method` in
+    /// `create().method`, or named by a string, as in `getattr(value, "method")`. It may be a
+    /// method of any class.
+    Access(String),
+    /// An attribute whose name is not known, as in `getattr(value, name)`, of a value that
+    /// is an instance of one of the named classes, or of any class when none is named.
+    AccessAny(Vec<ClassRef>),
+    /// The attributes of one of the named classes listed without accessing them by name, as
+    /// in `vars(cls)`. Values of other classes are taken not to be listed for their methods.
+    List(Vec<ClassRef>),
+}
+
+/// How code tells the class of a value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClassRef {
+    /// The dotted name of the class, or of the value when it is a class itself.
+    Named(DottedName),
+    /// The dotted name of a function or class the value is returned by calling.
+    Returned(DottedName),
+}
+
+/// What a function assigns to one of its names.
+#[derive(Debug)]
+enum Assigned {
+    Classes(Vec<ClassRef>),
+    /// Another name of the function.
+    Name(String),
+    Unknown,
 }
 
 /// A top-level statement, or the header of a top-level compound statement.
@@ -110,6 +147,224 @@ impl Unit {
     }
 }
 
+/// A class at the top level of a module, for telling which of its methods are only called by
+/// name.
+#[derive(Debug)]
+struct ClassDef {
+    name: String,
+    /// The bases, or `None` for a base that is not a dotted name.
+    bases: Vec<Option<DottedName>>,
+    /// Whether something may call the methods of the class without naming them: a metaclass, a
+    /// decorator of the class, or pytest, for a test class.
+    is_open: bool,
+    /// The methods, and the decorators of each: their dotted names and whether they are
+    /// called, as in `@retry(3)`, or `None` for a decorator that is another expression.
+    methods: Vec<(String, Vec<Option<Decorator>>)>,
+}
+
+/// A decorator: its dotted name, and whether it is called with arguments.
+type Decorator = (DottedName, bool);
+
+/// Whether a function only wraps the function it decorates, when it is used as a decorator
+/// (`@function`) and when the function it returns is (`@function(...)`).
+#[derive(Debug, Clone, Copy, Default)]
+struct Wrapper {
+    direct: bool,
+    factory: bool,
+}
+
+/// Functions that may be passed a decorated function without calling it later on.
+const INSPECTING_FUNCTIONS: [&str; 13] = [
+    "callable",
+    "cast",
+    "get_type_hints",
+    "getattr",
+    "hasattr",
+    "isasyncgenfunction",
+    "iscoroutinefunction",
+    "isgeneratorfunction",
+    "isinstance",
+    "signature",
+    "unwrap",
+    "update_wrapper",
+    "wraps",
+];
+
+/// Finds uses of a function passed to a decorator that may let other code call it later
+/// on: anything but calling it, returning it, reading its attributes and inspecting it.
+struct Leaks<'a> {
+    name: &'a str,
+    found: bool,
+}
+
+impl<'ast> Visitor<'ast> for Leaks<'_> {
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        match stmt {
+            Stmt::Return(statement) if self.is_name(statement.value.as_deref()) => {}
+            _ => visitor::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        match expr {
+            Expr::Name(name) if name.id.as_str() == self.name && name.ctx == ExprContext::Load => {
+                self.found = true;
+            }
+            Expr::Attribute(attribute) if self.is_name(Some(&attribute.value)) => {}
+            Expr::Call(call) => {
+                if !self.is_name(Some(&call.func)) {
+                    self.visit_expr(&call.func);
+                }
+                let is_inspecting = attribute_path(&call.func).is_some_and(|(name, path)| {
+                    INSPECTING_FUNCTIONS.contains(&path.last().unwrap_or(&name).as_str())
+                });
+                for argument in &call.arguments.args {
+                    if !(is_inspecting && self.is_name(Some(argument))) {
+                        self.visit_expr(argument);
+                    }
+                }
+                for keyword in &call.arguments.keywords {
+                    self.visit_expr(&keyword.value);
+                }
+            }
+            _ => visitor::walk_expr(self, expr),
+        }
+    }
+}
+
+impl Leaks<'_> {
+    fn is_name(&self, expr: Option<&Expr>) -> bool {
+        matches!(expr, Some(Expr::Name(name)) if name.id.as_str() == self.name)
+    }
+}
+
+/// Whether `function` only wraps the function it is passed as its first argument.
+fn is_wrapper(function: &ruff_python_ast::StmtFunctionDef) -> bool {
+    let parameters = &function.parameters;
+    let Some(first) = parameters.posonlyargs.iter().chain(&parameters.args).next() else {
+        return false;
+    };
+    let mut leaks = Leaks {
+        name: first.name().as_str(),
+        found: false,
+    };
+    leaks.visit_body(&function.body);
+    !leaks.found
+}
+
+/// How `function` hands on the functions it decorates.
+fn wrapper(function: &ruff_python_ast::StmtFunctionDef) -> Wrapper {
+    // `@function(...)` decorates with the function that is returned.
+    let returned = function.body.iter().find_map(|stmt| match stmt {
+        Stmt::Return(statement) => match statement.value.as_deref() {
+            Some(Expr::Name(name)) => Some(name.id.as_str()),
+            _ => None,
+        },
+        _ => None,
+    });
+    let factory = function.body.iter().any(|stmt| match stmt {
+        Stmt::FunctionDef(inner) => Some(inner.name.id.as_str()) == returned && is_wrapper(inner),
+        _ => false,
+    });
+    Wrapper {
+        direct: is_wrapper(function),
+        factory,
+    }
+}
+
+/// Decorators of methods that do not hand the method to code calling it by other means than
+/// its name.
+const PLAIN_METHOD_DECORATORS: [&str; 15] = [
+    "abstractmethod",
+    "asynccontextmanager",
+    "cache",
+    "cached_property",
+    "classmethod",
+    "contextmanager",
+    "deleter",
+    "final",
+    "getter",
+    "lru_cache",
+    "overload",
+    "override",
+    "property",
+    "setter",
+    "staticmethod",
+];
+
+/// Decorators of classes that do not call the methods of the class, except for those with
+/// names like `__eq__`.
+const PLAIN_CLASS_DECORATORS: [&str; 4] =
+    ["dataclass", "final", "runtime_checkable", "total_ordering"];
+
+/// Bases outside of the workspace that do not call the methods of their subclasses, except
+/// for those with names like `__init__`.
+const PLAIN_BASES: [&str; 8] = [
+    "ABC",
+    "Generic",
+    "Protocol",
+    "abc.ABC",
+    "object",
+    "typing.Generic",
+    "typing.Protocol",
+    "typing_extensions.Protocol",
+];
+
+/// Types whose values have no methods defined in the workspace.
+const PLAIN_TYPES: [&str; 14] = [
+    "None",
+    "bool",
+    "bytearray",
+    "bytes",
+    "complex",
+    "dict",
+    "float",
+    "frozenset",
+    "int",
+    "list",
+    "set",
+    "str",
+    "tuple",
+    "type",
+];
+
+/// Functions taking the name of an attribute as a string.
+const REFLECTIVE_FUNCTIONS: [&str; 9] = [
+    "attrgetter",
+    "delattr",
+    "getattr",
+    "hasattr",
+    "methodcaller",
+    "object",
+    "patch",
+    "setattr",
+    "spy",
+];
+
+/// The last name of a decorator: `setter` for `@value.setter`, `lru_cache` for
+/// `@functools.lru_cache(maxsize=1)`.
+fn decorator_name(expr: &Expr) -> Option<String> {
+    let expr = match expr {
+        Expr::Call(call) => &*call.func,
+        other => other,
+    };
+    let (name, mut path) = attribute_path(expr)?;
+    Some(path.pop().unwrap_or(name))
+}
+
+fn is_identifier(name: &str) -> bool {
+    let mut characters = name.chars();
+    characters
+        .next()
+        .is_some_and(|first| first == '_' || first.is_alphabetic())
+        && characters.all(|character| character == '_' || character.is_alphanumeric())
+}
+
+/// Whether a method has a name like `__init__`, which Python calls itself.
+fn is_special_method(name: &str) -> bool {
+    name.len() > 4 && name.starts_with("__") && name.ends_with("__")
+}
+
 #[derive(Debug)]
 pub(super) struct Module {
     pub(super) name: String,
@@ -118,6 +373,12 @@ pub(super) struct Module {
     is_package: bool,
     /// Top-level statements; empty for modules deleted by the diff.
     units: Vec<Unit>,
+    /// The classes among them.
+    classes: Vec<ClassDef>,
+    /// The functions among them that only wrap the functions they decorate.
+    wrappers: HashMap<String, Wrapper>,
+    /// The functions among them with a return annotation, and the names in it.
+    returns: HashMap<String, Vec<DottedName>>,
     /// The tests and fixtures defined by the module.
     pub(super) pytest: PytestInfo,
     /// The API routes and requests of the module.
@@ -130,14 +391,68 @@ struct NameCollector<'a> {
     is_package: bool,
     names: BTreeSet<String>,
     /// Names referenced through attributes, with the attributes.
-    attributes: BTreeSet<(String, Vec<String>)>,
+    attributes: BTreeSet<DottedName>,
     imports: Vec<Dependency>,
+    /// Attributes accessed on something that is not a name, or named by a string.
+    accessed: BTreeSet<String>,
+    /// Accesses of attributes whose names are not known: the value accessed, when it is a
+    /// dotted name, whether its attributes are only listed, and the name of the variable
+    /// holding the name of the attribute, when it is one.
+    dynamic: Vec<DynamicAccess>,
+    /// Variables holding the fields of a class, from loops like
+    /// `for field in dataclasses.fields(value)`. Fields are not methods.
+    fields: HashSet<String>,
+    /// What is assigned to the names of the functions.
+    assigned: HashMap<String, Vec<Assigned>>,
+    /// For the methods of a class: the class, and the name of the instance the method is
+    /// called on, like `self`.
+    instance: Option<(String, String)>,
+    /// The parameters of the functions and the names in their annotations, or `None` for
+    /// those without one.
+    annotations: HashMap<String, Option<Vec<DottedName>>>,
     /// Expressions whose names are not dependencies of the code they are in.
     excluded: Vec<TextRange>,
 }
 
+/// An access of an attribute whose name is not known.
+struct DynamicAccess {
+    /// The value accessed, when it is a dotted name.
+    value: Option<DottedName>,
+    /// Whether the attributes of the value are only listed, as by `vars(value)`.
+    is_listing: bool,
+    /// The variable holding the name of the attribute, when it is held by one.
+    variable: Option<String>,
+}
+
+/// The dotted names in a type annotation, such as `Policy` and `None` in `Policy | None`.
+fn annotation_names(annotation: &Expr) -> Vec<DottedName> {
+    struct Names(Vec<DottedName>);
+    impl<'ast> Visitor<'ast> for Names {
+        fn visit_expr(&mut self, expr: &'ast Expr) {
+            match expr {
+                Expr::StringLiteral(string) => {
+                    // A forward reference.
+                    for name in string.value.to_str().split(['|', '[', ']', ',']) {
+                        let mut segments = name.trim().split('.').map(str::to_string);
+                        if let Some(first) = segments.next().filter(|first| is_identifier(first)) {
+                            self.0.push((first, segments.collect()));
+                        }
+                    }
+                }
+                expr => match attribute_path(expr) {
+                    Some(name) => self.0.push(name),
+                    None => visitor::walk_expr(self, expr),
+                },
+            }
+        }
+    }
+    let mut names = Names(Vec::new());
+    names.visit_expr(annotation);
+    names.0
+}
+
 /// Split `name.a.b` into the name and its attributes.
-pub(super) fn attribute_path(expr: &Expr) -> Option<(String, Vec<String>)> {
+pub(super) fn attribute_path(expr: &Expr) -> Option<DottedName> {
     let mut path = Vec::new();
     let mut expr = expr;
     loop {
@@ -184,6 +499,52 @@ impl<'ast> Visitor<'ast> for NameCollector<'_> {
                     });
                 }
             }
+            Stmt::FunctionDef(function) => {
+                let parameters = &function.parameters;
+                for parameter in parameters
+                    .posonlyargs
+                    .iter()
+                    .chain(&parameters.args)
+                    .chain(&parameters.kwonlyargs)
+                {
+                    let names = parameter.annotation().map(annotation_names);
+                    // Parameters of the same name are not told apart.
+                    self.annotations
+                        .entry(parameter.name().to_string())
+                        .and_modify(|known| match (known.as_mut(), &names) {
+                            (Some(known), Some(names)) => known.extend(names.iter().cloned()),
+                            _ => *known = None,
+                        })
+                        .or_insert(names);
+                }
+                visitor::walk_stmt(self, stmt);
+            }
+            Stmt::For(for_stmt) => {
+                self.field_loop(&for_stmt.target, &for_stmt.iter);
+                if let Expr::Name(target) = &*for_stmt.target {
+                    // The elements of a parameter are of the classes in its annotation.
+                    let assigned = match &*for_stmt.iter {
+                        Expr::Name(iterated) => Assigned::Name(iterated.id.to_string()),
+                        _ => Assigned::Unknown,
+                    };
+                    self.assign(target.id.as_str(), assigned);
+                }
+                visitor::walk_stmt(self, stmt);
+            }
+            Stmt::Assign(assign) => {
+                if let [Expr::Name(target)] = assign.targets.as_slice() {
+                    self.assign_value(target.id.as_str(), &assign.value);
+                }
+                visitor::walk_stmt(self, stmt);
+            }
+            Stmt::AnnAssign(assign) => {
+                if let Expr::Name(target) = &*assign.target {
+                    let classes = annotation_names(&assign.annotation);
+                    let classes = classes.into_iter().map(ClassRef::Named).collect();
+                    self.assign(target.id.as_str(), Assigned::Classes(classes));
+                }
+                visitor::walk_stmt(self, stmt);
+            }
             _ => visitor::walk_stmt(self, stmt),
         }
     }
@@ -204,15 +565,42 @@ impl<'ast> Visitor<'ast> for NameCollector<'_> {
                 }
                 self.excluded
                     .extend(fastapi::added_route_endpoint(call).map(Ranged::range));
+                self.reflection(call);
             }
             Expr::Name(name) if name.ctx == ExprContext::Load => {
                 self.names.insert(name.id.to_string());
             }
-            Expr::Attribute(_) => {
+            Expr::Named(named) => {
+                if let Expr::Name(target) = &*named.target {
+                    self.assign_value(target.id.as_str(), &named.value);
+                }
+            }
+            Expr::Generator(_) | Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) => {
+                let generators: &[ruff_python_ast::Comprehension] = match expr {
+                    Expr::Generator(generator) => &generator.generators,
+                    Expr::ListComp(list) => &list.generators,
+                    Expr::SetComp(set) => &set.generators,
+                    Expr::DictComp(dict) => &dict.generators,
+                    _ => &[],
+                };
+                for generator in generators {
+                    self.field_loop(&generator.target, &generator.iter);
+                }
+            }
+            Expr::Attribute(attribute) => {
+                // `cls.__dict__` holds the methods of the class.
+                if attribute.attr.as_str() == "__dict__" {
+                    self.dynamic.push(DynamicAccess {
+                        value: attribute_path(&attribute.value),
+                        is_listing: true,
+                        variable: None,
+                    });
+                }
                 if let Some(attribute) = attribute_path(expr) {
                     self.attributes.insert(attribute);
                     return;
                 }
+                self.accessed.insert(attribute.attr.id.to_string());
             }
             _ => {}
         }
@@ -221,7 +609,184 @@ impl<'ast> Visitor<'ast> for NameCollector<'_> {
 }
 
 impl NameCollector<'_> {
+    /// Record the attributes `call` names with strings, when it is a call like
+    /// `getattr(value, "name")`, `monkeypatch.setattr(value, "name", other)` or
+    /// `patch("package.module.Class.name")`.
+    fn reflection(&mut self, call: &ruff_python_ast::ExprCall) {
+        let Some((name, path)) = attribute_path(&call.func) else {
+            return;
+        };
+        let function = path.last().unwrap_or(&name).as_str();
+        let value = call.arguments.args.first();
+        // Listing the attributes of a class finds its methods without naming them.
+        if matches!(function, "vars" | "dir" | "getmembers")
+            && let Some(value) = value
+        {
+            self.dynamic.push(DynamicAccess {
+                value: attribute_path(value),
+                is_listing: true,
+                variable: None,
+            });
+        }
+        if !REFLECTIVE_FUNCTIONS.contains(&function) {
+            return;
+        }
+        // The arguments naming the attributes that are read, and may be called.
+        let read: &[usize] = match function {
+            "getattr" => &[1],
+            "methodcaller" => &[0],
+            "attrgetter" => &[0, 1, 2, 3],
+            _ => &[],
+        };
+        for (position, argument) in call.arguments.args.iter().enumerate() {
+            match argument {
+                Expr::StringLiteral(string) => self.accessed.extend(
+                    string
+                        .value
+                        .to_str()
+                        .split('.')
+                        .filter(|segment| is_identifier(segment))
+                        .map(str::to_string),
+                ),
+                // `getattr(value, name)` reads an attribute of `value`. The values the other
+                // functions are used on are not known.
+                _ if read.contains(&position) => {
+                    let value = value
+                        .filter(|_| function == "getattr")
+                        .and_then(attribute_path);
+                    // `getattr(value, field.name)`
+                    let variable = match argument {
+                        Expr::Name(name) => Some(name.id.to_string()),
+                        Expr::Attribute(attribute) if attribute.attr.as_str() == "name" => {
+                            attribute_path(&attribute.value)
+                                .filter(|(_, path)| path.is_empty())
+                                .map(|(name, _)| name)
+                        }
+                        _ => None,
+                    };
+                    self.dynamic.push(DynamicAccess {
+                        value,
+                        is_listing: false,
+                        variable,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Record the variable of a loop over the fields of a class, as in
+    /// `for field in dataclasses.fields(value)`.
+    fn field_loop(&mut self, target: &Expr, iterated: &Expr) {
+        let is_fields = match iterated {
+            Expr::Call(call) => attribute_path(&call.func)
+                .is_some_and(|(name, path)| path.last().unwrap_or(&name) == "fields"),
+            _ => false,
+        };
+        if let (true, Expr::Name(target)) = (is_fields, target) {
+            self.fields.insert(target.id.to_string());
+        }
+    }
+
+    fn assign(&mut self, name: &str, assigned: Assigned) {
+        self.assigned
+            .entry(name.to_string())
+            .or_default()
+            .push(assigned);
+    }
+
+    /// Record what `name = value` assigns: what a function or class returns, or another name.
+    fn assign_value(&mut self, name: &str, value: &Expr) {
+        let value = match value {
+            Expr::Await(awaited) => &*awaited.value,
+            value => value,
+        };
+        let assigned = match value {
+            Expr::Name(other) => Assigned::Name(other.id.to_string()),
+            Expr::Call(call) => match attribute_path(&call.func) {
+                Some(callee) => Assigned::Classes(vec![ClassRef::Returned(callee)]),
+                None => Assigned::Unknown,
+            },
+            _ => Assigned::Unknown,
+        };
+        self.assign(name, assigned);
+    }
+
+    /// The classes the value named `name.path` may be an instance of, or may be itself, as
+    /// far as the code tells: the class of the method for `self`, the annotation of a
+    /// parameter, what is assigned to a name, or the dotted name itself. `None` when the code
+    /// does not tell.
+    fn classes_of(
+        &self,
+        name: &str,
+        path: &[String],
+        visiting: &mut Vec<String>,
+    ) -> Option<Vec<ClassRef>> {
+        if !path.is_empty() {
+            return match self.is_local(name) {
+                // An attribute of a value of the function.
+                true => None,
+                false => Some(vec![ClassRef::Named((name.to_string(), path.to_vec()))]),
+            };
+        }
+        if let Some((class, instance)) = &self.instance
+            && instance == name
+        {
+            return Some(vec![ClassRef::Named((class.clone(), Vec::new()))]);
+        }
+        if !self.is_local(name) {
+            return Some(vec![ClassRef::Named((name.to_string(), Vec::new()))]);
+        }
+        // Names assigned from each other are of no class that is known.
+        if visiting.iter().any(|visited| visited == name) {
+            return None;
+        }
+        visiting.push(name.to_string());
+        let mut classes = Vec::new();
+        if let Some(annotation) = self.annotations.get(name) {
+            classes.extend(annotation.clone()?.into_iter().map(ClassRef::Named));
+        }
+        for assigned in self.assigned.get(name).into_iter().flatten() {
+            match assigned {
+                Assigned::Classes(assigned) => classes.extend(assigned.iter().cloned()),
+                Assigned::Name(other) => classes.extend(self.classes_of(other, &[], visiting)?),
+                Assigned::Unknown => return None,
+            }
+        }
+        visiting.pop();
+        Some(classes)
+    }
+
+    /// Whether `name` is a parameter or assigned in the functions.
+    fn is_local(&self, name: &str) -> bool {
+        self.annotations.contains_key(name) || self.assigned.contains_key(name)
+    }
+
     fn into_dependencies(self) -> Vec<Dependency> {
+        let dynamic: Vec<_> = self
+            .dynamic
+            .iter()
+            .filter(|access| {
+                // The name of a field is not the name of a method.
+                !access
+                    .variable
+                    .as_ref()
+                    .is_some_and(|variable| self.fields.contains(variable))
+            })
+            .filter_map(|access| {
+                let classes = access
+                    .value
+                    .as_ref()
+                    .and_then(|(name, path)| self.classes_of(name, path, &mut Vec::new()));
+                match (classes, access.is_listing) {
+                    (Some(classes), true) => Some(Dependency::List(classes)),
+                    (Some(classes), false) => Some(Dependency::AccessAny(classes)),
+                    // Values that are not known to be a class are not listed for methods.
+                    (None, true) => None,
+                    (None, false) => Some(Dependency::AccessAny(Vec::new())),
+                }
+            })
+            .collect();
         self.names
             .into_iter()
             .map(Dependency::Name)
@@ -231,6 +796,8 @@ impl NameCollector<'_> {
                     .map(|(name, path)| Dependency::Attribute(name, path)),
             )
             .chain(self.imports)
+            .chain(self.accessed.into_iter().map(Dependency::Access))
+            .chain(dynamic)
             .collect()
     }
 }
@@ -281,6 +848,18 @@ struct UnitExtractor<'a> {
     source: &'a str,
     line_index: LineIndex,
     units: Vec<Unit>,
+    classes: Vec<ClassDef>,
+    wrappers: HashMap<String, Wrapper>,
+    returns: HashMap<String, Vec<DottedName>>,
+}
+
+/// What [`UnitExtractor`] finds in a module.
+#[derive(Default)]
+struct Extracted {
+    units: Vec<Unit>,
+    classes: Vec<ClassDef>,
+    wrappers: HashMap<String, Wrapper>,
+    returns: HashMap<String, Vec<DottedName>>,
 }
 
 impl<'a> UnitExtractor<'a> {
@@ -290,7 +869,7 @@ impl<'a> UnitExtractor<'a> {
         tests: Option<&'a Collection>,
         source: &'a str,
         body: &[Stmt],
-    ) -> Vec<Unit> {
+    ) -> Extracted {
         let mut extractor = Self {
             module,
             is_package,
@@ -298,9 +877,17 @@ impl<'a> UnitExtractor<'a> {
             source,
             line_index: LineIndex::from_source_text(source),
             units: Vec::new(),
+            classes: Vec::new(),
+            wrappers: HashMap::new(),
+            returns: HashMap::new(),
         };
         extractor.collect_all(body);
-        extractor.units
+        Extracted {
+            units: extractor.units,
+            classes: extractor.classes,
+            wrappers: extractor.wrappers,
+            returns: extractor.returns,
+        }
     }
 
     fn collector(&self) -> NameCollector<'a> {
@@ -310,6 +897,12 @@ impl<'a> UnitExtractor<'a> {
             names: BTreeSet::new(),
             attributes: BTreeSet::new(),
             imports: Vec::new(),
+            accessed: BTreeSet::new(),
+            dynamic: Vec::new(),
+            fields: HashSet::new(),
+            assigned: HashMap::new(),
+            instance: None,
+            annotations: HashMap::new(),
             excluded: Vec::new(),
         }
     }
@@ -437,10 +1030,103 @@ impl<'a> UnitExtractor<'a> {
         );
     }
 
+    /// The bases of a class, and whether a metaclass or a decorator of the class may call its
+    /// methods.
+    fn class_def(class: &StmtClassDef, is_test: bool) -> ClassDef {
+        let arguments = class.arguments.as_deref();
+        let bases = arguments
+            .into_iter()
+            .flat_map(|arguments| &arguments.args)
+            .map(|base| match base {
+                // `Generic[T]`
+                Expr::Subscript(subscript) => attribute_path(&subscript.value),
+                base => attribute_path(base),
+            })
+            .collect();
+        let has_metaclass = arguments.is_some_and(|arguments| {
+            arguments
+                .find_keyword("metaclass")
+                .is_some_and(|metaclass| {
+                    decorator_name(&metaclass.value).as_deref() != Some("ABCMeta")
+                })
+        });
+        let is_decorated = class.decorator_list.iter().any(|decorator| {
+            !decorator_name(&decorator.expression)
+                .is_some_and(|name| PLAIN_CLASS_DECORATORS.contains(&name.as_str()))
+        });
+        ClassDef {
+            name: class.name.id.to_string(),
+            bases,
+            is_open: is_test || has_metaclass || is_decorated,
+            methods: Vec::new(),
+        }
+    }
+
+    /// Split a class into a unit per method, so that a change to one method does not change
+    /// the others, and a unit for the rest of the class: its decorators, bases and the
+    /// statements that are not methods.
+    fn collect_class(&mut self, class: &StmtClassDef) {
+        let name = class.name.id.to_string();
+        let mut definition = Self::class_def(class, false);
+        let mut shared = self.collector();
+        for decorator in &class.decorator_list {
+            shared.visit_decorator(decorator);
+        }
+        if let Some(arguments) = &class.arguments {
+            shared.visit_arguments(arguments);
+        }
+        for stmt in &class.body {
+            let Stmt::FunctionDef(function) = stmt else {
+                shared.visit_stmt(stmt);
+                continue;
+            };
+            let method = function.name.id.as_str();
+            let decorators = function
+                .decorator_list
+                .iter()
+                .map(|decorator| match &decorator.expression {
+                    Expr::Call(call) => attribute_path(&call.func).map(|name| (name, true)),
+                    other => attribute_path(other).map(|name| (name, false)),
+                })
+                .collect();
+            let mut collector = self.collector();
+            let parameters = &function.parameters;
+            collector.instance = parameters
+                .posonlyargs
+                .iter()
+                .chain(&parameters.args)
+                .next()
+                .map(|instance| (name.clone(), instance.name().to_string()));
+            collector.visit_stmt(stmt);
+            let dependencies = collector.into_dependencies();
+            let symbol = format!("{name}.{method}");
+            self.push(stmt.range(), vec![(symbol, dependencies)], Vec::new());
+            definition.methods.push((method.to_string(), decorators));
+        }
+        // A method the class uses by its name, as in `run = start`, is used by all code
+        // using the class.
+        let used: Vec<_> = definition
+            .methods
+            .iter()
+            .filter(|(method, _)| shared.names.contains(method))
+            .map(|(method, _)| Dependency::Name(format!("{name}.{method}")))
+            .collect();
+        let mut dependencies = shared.into_dependencies();
+        dependencies.extend(used);
+        self.push(class.range(), vec![(name, dependencies)], Vec::new());
+        self.classes.push(definition);
+    }
+
     fn collect(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::FunctionDef(function) => {
                 let dependencies = self.stmt_dependencies(stmt);
+                self.wrappers
+                    .insert(function.name.id.to_string(), wrapper(function));
+                if let Some(returns) = &function.returns {
+                    self.returns
+                        .insert(function.name.id.to_string(), annotation_names(returns));
+                }
                 self.push(
                     stmt.range(),
                     vec![(function.name.id.to_string(), dependencies)],
@@ -450,16 +1136,11 @@ impl<'a> UnitExtractor<'a> {
             Stmt::ClassDef(class) if self.tests.is_some_and(|tests| tests.is_test_class(class)) => {
                 if let Some(tests) = self.tests {
                     self.collect_test_class(class, class.name.id.to_string(), tests);
+                    // pytest calls the tests and fixtures the class inherits.
+                    self.classes.push(Self::class_def(class, true));
                 }
             }
-            Stmt::ClassDef(class) => {
-                let dependencies = self.stmt_dependencies(stmt);
-                self.push(
-                    stmt.range(),
-                    vec![(class.name.id.to_string(), dependencies)],
-                    Vec::new(),
-                );
-            }
+            Stmt::ClassDef(class) => self.collect_class(class),
             Stmt::Assign(assign) => {
                 let targets: Vec<_> = assign.targets.iter().collect();
                 self.push_bindings(stmt, &targets);
@@ -694,10 +1375,73 @@ pub(super) struct Graph<'a> {
     keys: Vec<NodeKey>,
     /// `dependencies[node]` lists the nodes `node` depends on.
     dependencies: Vec<Vec<NodeId>>,
+    /// The names of the attributes accessed by code.
+    attributes: HashMap<String, AttributeId>,
+    /// `accessed[node]` lists the attributes `node` accesses on values it does not know the
+    /// class of.
+    accessed: Vec<Vec<AttributeId>>,
+    /// Nodes accessing attributes whose names are not known, of values of any class.
+    accesses_any: HashSet<NodeId>,
+    /// The same for values of the named classes, each as the node, its module, the names of
+    /// the classes, and whether the attributes are only listed. They are resolved once the
+    /// classes are known.
+    dynamic_accesses: Vec<(NodeId, ModuleId, Vec<ClassRef>, bool)>,
+    /// The methods that are only reached by accessing an attribute with their name.
+    methods: Methods,
     /// What pytest collects as tests from the files of each workspace member.
     collections: Vec<Collection>,
     /// Where fixtures are found by name. Empty until tests are added to the graph.
     pub(super) fixture_index: FixtureIndex,
+}
+
+type AttributeId = usize;
+
+/// The methods that are reached by code reaching both their class and an access of an
+/// attribute with their name, instead of by all code reaching their class.
+#[derive(Debug, Default)]
+struct Methods {
+    /// Per class, its methods and the attribute each is accessed as.
+    of_class: HashMap<NodeId, Vec<(AttributeId, NodeId)>>,
+    /// Per attribute, the methods accessed as it and the class of each.
+    by_attribute: HashMap<AttributeId, Vec<(NodeId, NodeId)>>,
+    /// The attribute each method is accessed as.
+    attribute: HashMap<NodeId, AttributeId>,
+    /// The class of each method.
+    class: HashMap<NodeId, NodeId>,
+    /// Per node, the classes it accesses attributes of without their names being known.
+    accessed_classes: HashMap<NodeId, Vec<NodeId>>,
+    /// Per class, the nodes accessing its attributes that way.
+    class_accessors: HashMap<NodeId, Vec<NodeId>>,
+}
+
+/// Which of a number of sets of nodes, the roots, reach each node.
+pub(super) struct Reach {
+    /// How many 64-bit words hold a bit per set of roots.
+    words: usize,
+    /// Per node, the sets of roots reaching it.
+    bits: Vec<u64>,
+    /// `dependents[node]` lists the nodes depending on `node`.
+    dependents: Vec<Vec<NodeId>>,
+    /// Per attribute, the nodes accessing it.
+    accessors: HashMap<AttributeId, Vec<NodeId>>,
+}
+
+impl Reach {
+    /// Whether the roots numbered `root` reach `node`.
+    pub(super) fn has(&self, node: NodeId, root: usize) -> bool {
+        self.bits[node * self.words + root / 64] & (1 << (root % 64)) != 0
+    }
+}
+
+/// Add the bits of `from` to those at `at`, returning whether any was added.
+fn add_bits(bits: &mut [u64], at: usize, from: &[u64]) -> bool {
+    let mut is_changed = false;
+    for (word, added) in bits[at..at + from.len()].iter_mut().zip(from) {
+        let merged = *word | added;
+        is_changed |= merged != *word;
+        *word = merged;
+    }
+    is_changed
 }
 
 /// The nodes reached by a change.
@@ -722,6 +1466,11 @@ impl<'a> Graph<'a> {
             ids: HashMap::new(),
             keys: Vec::new(),
             dependencies: Vec::new(),
+            attributes: HashMap::new(),
+            accessed: Vec::new(),
+            accesses_any: HashSet::new(),
+            dynamic_accesses: Vec::new(),
+            methods: Methods::default(),
             collections: workspace
                 .members
                 .iter()
@@ -753,6 +1502,7 @@ impl<'a> Graph<'a> {
         }
 
         graph.build_edges();
+        graph.track_methods();
         graph
     }
 
@@ -773,7 +1523,7 @@ impl<'a> Graph<'a> {
         };
         let tests = self.tests(member, path);
         let tests = tests.as_ref();
-        let (units, pytest, api) = std::fs::read_to_string(path)
+        let (extracted, pytest, api) = std::fs::read_to_string(path)
             .map(|source| {
                 let parsed = parse_unchecked_source(&source, PySourceType::from(path));
                 let body = &parsed.syntax().body;
@@ -784,6 +1534,12 @@ impl<'a> Graph<'a> {
                 )
             })
             .unwrap_or_default();
+        let Extracted {
+            units,
+            classes,
+            wrappers,
+            returns,
+        } = extracted;
         let id = self.modules.len();
         self.bound.push(
             units
@@ -842,6 +1598,9 @@ impl<'a> Graph<'a> {
             path: path.to_path_buf(),
             is_package,
             units,
+            classes,
+            wrappers,
+            returns,
             pytest,
             api,
         });
@@ -855,7 +1614,18 @@ impl<'a> Graph<'a> {
         self.ids.insert(key.clone(), id);
         self.keys.push(key);
         self.dependencies.push(Vec::new());
+        self.accessed.push(Vec::new());
         id
+    }
+
+    /// Record that `from` accesses the attribute `name` of a value it does not know the class
+    /// of, which may be a method of any class.
+    fn access(&mut self, from: NodeId, name: &str) {
+        let next = self.attributes.len();
+        let attribute = *self.attributes.entry(name.to_string()).or_insert(next);
+        if !self.accessed[from].contains(&attribute) {
+            self.accessed[from].push(attribute);
+        }
     }
 
     pub(super) fn edge(&mut self, from: NodeId, to: NodeId) {
@@ -922,12 +1692,276 @@ impl<'a> Graph<'a> {
         }
     }
 
+    /// Decide which methods are only reached by accessing an attribute with their name. The
+    /// others are part of their class: all code reaching the class depends on them.
+    ///
+    /// A method may be called without being named in the workspace when:
+    ///
+    /// - it has a name like `__init__`, or a decorator that may register it somewhere;
+    /// - its class has a metaclass or a decorator that may do the same;
+    /// - a class outside of the workspace, which may call the methods it expects subclasses to
+    ///   have, is a base of its class or of a class deriving from its class;
+    /// - a test class derives from its class, as pytest calls the tests, fixtures and setup
+    ///   methods of test classes.
+    fn track_methods(&mut self) {
+        let mut index: HashMap<(ModuleId, &str), usize> = HashMap::new();
+        let mut classes: Vec<(ModuleId, &ClassDef)> = Vec::new();
+        // Classes defined more than once in a module are not told apart.
+        let mut is_open = Vec::new();
+        for (module, definitions) in self.modules.iter().enumerate() {
+            for class in &definitions.classes {
+                match index.get(&(module, class.name.as_str())) {
+                    Some(&known) => is_open[known] = true,
+                    None => {
+                        index.insert((module, class.name.as_str()), classes.len());
+                        classes.push((module, class));
+                        is_open.push(class.is_open);
+                    }
+                }
+            }
+        }
+        for (module, definitions) in self.modules.iter().enumerate() {
+            for class in &definitions.classes {
+                let known = index[&(module, class.name.as_str())];
+                is_open[known] |= class.is_open;
+            }
+        }
+
+        let mut bases = vec![Vec::new(); classes.len()];
+        let mut derived = vec![Vec::new(); classes.len()];
+        for (class, &(module, definition)) in classes.iter().enumerate() {
+            for base in &definition.bases {
+                let Some((name, path)) = base else {
+                    is_open[class] = true;
+                    continue;
+                };
+                let definitions = self.definitions(module, name, path);
+                if definitions.is_empty() {
+                    let is_bound = self.bound[module].contains(name);
+                    let is_builtin = !is_bound && path.is_empty();
+                    let is_plain = (is_builtin && PLAIN_BASES.contains(&name.as_str()))
+                        || self
+                            .qualified_names(module, name, path)
+                            .iter()
+                            .any(|qualified| PLAIN_BASES.contains(&qualified.as_str()));
+                    is_open[class] |= !is_plain;
+                }
+                for (base_module, base_name) in definitions {
+                    match index.get(&(base_module, base_name.as_str())) {
+                        Some(&base) => {
+                            bases[class].push(base);
+                            derived[base].push(class);
+                        }
+                        // Something else than a class of the workspace.
+                        None => is_open[class] = true,
+                    }
+                }
+            }
+        }
+
+        // A class is open when any class it derives from is, and when any class deriving
+        // from it is.
+        fn spread(open: &mut [bool], links: &[Vec<usize>]) {
+            let mut queue: Vec<usize> = (0..open.len()).filter(|&class| open[class]).collect();
+            while let Some(class) = queue.pop() {
+                for &linked in &links[class] {
+                    if !open[linked] {
+                        open[linked] = true;
+                        queue.push(linked);
+                    }
+                }
+            }
+        }
+        spread(&mut is_open, &derived);
+        spread(&mut is_open, &bases);
+
+        // The classes whose attributes are accessed without their names being known: the
+        // classes named, those deriving from them, and all bases of those, as an instance may
+        // be of any class deriving from the one named.
+        let related = |class: usize| {
+            let mut family = vec![class];
+            let mut seen: HashSet<usize> = family.iter().copied().collect();
+            let mut next = 0;
+            while let Some(&class) = family.get(next) {
+                next += 1;
+                family.extend(derived[class].iter().filter(|&&class| seen.insert(class)));
+            }
+            next = 0;
+            while let Some(&class) = family.get(next) {
+                next += 1;
+                family.extend(bases[class].iter().filter(|&&class| seen.insert(class)));
+            }
+            family
+        };
+        // The classes a dotted name of a module stands for, or `None` when it may be a value
+        // of any class. A name from outside of the workspace, or a type like `str`, has no
+        // methods in the workspace.
+        let named = |module: ModuleId, name: &str, path: &[String]| {
+            let definitions = self.definitions(module, name, path);
+            if definitions.is_empty() {
+                let qualified = self.qualified_names(module, name, path);
+                let is_any = qualified.iter().any(|name| name == "typing.Any");
+                let is_type = path.is_empty() && PLAIN_TYPES.contains(&name);
+                return (!is_any && (is_type || !qualified.is_empty())).then(Vec::new);
+            }
+            definitions
+                .iter()
+                .map(|(module, name)| index.get(&(*module, name.as_str())).copied())
+                .collect::<Option<Vec<usize>>>()
+        };
+        let mut accesses: Vec<(NodeId, Option<Vec<usize>>)> = Vec::new();
+        for (node, module, references, is_listing) in &self.dynamic_accesses {
+            let mut found = Some(Vec::new());
+            for reference in references {
+                let classes = match reference {
+                    ClassRef::Named((name, path)) => named(*module, name, path),
+                    // Calling a class returns an instance of it, and calling a function what
+                    // its return annotation tells.
+                    ClassRef::Returned((name, path)) => self
+                        .definitions(*module, name, path)
+                        .iter()
+                        .map(
+                            |(module, name)| match index.get(&(*module, name.as_str())) {
+                                Some(&class) => Some(vec![class]),
+                                None => self.modules[*module]
+                                    .returns
+                                    .get(name)?
+                                    .iter()
+                                    .map(|(name, path)| named(*module, name, path))
+                                    .collect::<Option<Vec<_>>>()
+                                    .map(|classes| classes.concat()),
+                            },
+                        )
+                        .collect::<Option<Vec<_>>>()
+                        .filter(|classes| !classes.is_empty())
+                        .map(|classes| classes.concat()),
+                };
+                match (classes, found.as_mut()) {
+                    (Some(classes), Some(found)) => {
+                        found.extend(classes.into_iter().flat_map(related));
+                    }
+                    _ => found = None,
+                }
+            }
+            match found {
+                Some(found) => accesses.push((*node, Some(found))),
+                // Values that are not known to be of a class are not listed for methods.
+                None if *is_listing => {}
+                None => accesses.push((*node, None)),
+            }
+        }
+        let class_keys: Vec<_> = classes
+            .iter()
+            .map(|&(module, class)| NodeKey::Symbol(module, class.name.clone()))
+            .collect();
+
+        let mut tracked = Vec::new();
+        let mut parts = Vec::new();
+        for (class, &(module, definition)) in classes.iter().enumerate() {
+            for (method, decorators) in &definition.methods {
+                let symbol = format!("{}.{method}", definition.name);
+                let is_tracked = !is_open[class]
+                    && !is_special_method(method)
+                    && decorators.iter().all(|decorator| {
+                        decorator
+                            .as_ref()
+                            .is_some_and(|decorator| self.is_plain_decorator(module, decorator))
+                    });
+                let entry = (module, definition.name.clone(), symbol, method.clone());
+                if is_tracked {
+                    tracked.push(entry);
+                } else {
+                    parts.push(entry);
+                }
+            }
+        }
+        for (module, class, symbol, _) in parts {
+            let class = self.node(NodeKey::Symbol(module, class));
+            let method = self.node(NodeKey::Symbol(module, symbol));
+            self.edge(class, method);
+        }
+        for (module, class, symbol, name) in tracked {
+            let class = self.node(NodeKey::Symbol(module, class));
+            let method = self.node(NodeKey::Symbol(module, symbol));
+            // A method defined more than once is tracked once.
+            if self.methods.attribute.contains_key(&method) {
+                continue;
+            }
+            let next = self.attributes.len();
+            let attribute = *self.attributes.entry(name).or_insert(next);
+            self.methods.attribute.insert(method, attribute);
+            self.methods.class.insert(method, class);
+            self.methods
+                .of_class
+                .entry(class)
+                .or_default()
+                .push((attribute, method));
+            self.methods
+                .by_attribute
+                .entry(attribute)
+                .or_default()
+                .push((class, method));
+        }
+        for (node, found) in accesses {
+            let Some(found) = found else {
+                self.accesses_any.insert(node);
+                continue;
+            };
+            for class in found {
+                let class = self.node(class_keys[class].clone());
+                if !self.methods.of_class.contains_key(&class) {
+                    continue;
+                }
+                let accessed = self.methods.accessed_classes.entry(node).or_default();
+                if !accessed.contains(&class) {
+                    accessed.push(class);
+                    self.methods
+                        .class_accessors
+                        .entry(class)
+                        .or_default()
+                        .push(node);
+                }
+            }
+        }
+    }
+
+    /// Whether a decorator of a method in `module` leaves the method to be called by its name
+    /// only: one known to, or a function of the workspace that only wraps the method.
+    fn is_plain_decorator(&self, module: ModuleId, decorator: &Decorator) -> bool {
+        let ((name, path), is_called) = decorator;
+        let definitions = self.definitions(module, name, path);
+        if definitions.is_empty() {
+            return PLAIN_METHOD_DECORATORS.contains(&path.last().unwrap_or(name).as_str());
+        }
+        definitions.iter().all(|(module, function)| {
+            self.modules[*module]
+                .wrappers
+                .get(function)
+                .is_some_and(|wrapper| match is_called {
+                    true => wrapper.factory,
+                    false => wrapper.direct,
+                })
+        })
+    }
+
     fn add_dependencies(&mut self, module: ModuleId, from: NodeId, dependencies: &[Dependency]) {
         let member = self.modules[module].member;
         for dependency in dependencies {
             match dependency {
                 Dependency::Name(name) => self.add_reference(module, from, name, &[]),
                 Dependency::Attribute(name, path) => self.add_reference(module, from, name, path),
+                Dependency::Access(name) => self.access(from, name),
+                Dependency::AccessAny(classes) if classes.is_empty() => {
+                    self.accesses_any.insert(from);
+                }
+                Dependency::AccessAny(classes) => {
+                    self.dynamic_accesses
+                        .push((from, module, classes.clone(), false));
+                }
+                Dependency::List(classes) => {
+                    self.dynamic_accesses
+                        .push((from, module, classes.clone(), true));
+                }
                 Dependency::Import(name) => {
                     for target in self.candidates(name, member) {
                         let to = self.node(NodeKey::Body(target));
@@ -976,6 +2010,10 @@ impl<'a> Graph<'a> {
         path: &[String],
     ) {
         let member = self.modules[module].member;
+        // The attributes may be methods of what the name holds.
+        for segment in path {
+            self.access(from, segment);
+        }
         if self.bound[module].contains(name) {
             let to = self.node(NodeKey::Symbol(module, name.to_string()));
             self.edge(from, to);
@@ -1326,13 +2364,14 @@ impl<'a> Graph<'a> {
             let name = &self.modules[module].name;
             let is_package = self.modules[module].is_package;
             let parsed = parse_unchecked_source(&removal.text, PySourceType::from(path));
-            removed_units.extend(UnitExtractor::extract(
+            let removed = UnitExtractor::extract(
                 name,
                 is_package,
                 tests.as_ref(),
                 &removal.text,
                 &parsed.syntax().body,
-            ));
+            );
+            removed_units.extend(removed.units);
         }
 
         let mut changed_keys = Vec::new();
@@ -1416,13 +2455,219 @@ impl<'a> Graph<'a> {
         }
     }
 
-    /// Propagate changes from the changed nodes to everything depending on them. This marks the
-    /// same nodes as following the dependencies of every node to a changed node.
-    pub(super) fn taint(&self, seeds: &[NodeId]) -> Taint {
+    /// The nodes depending on each node.
+    fn dependents(&self) -> Vec<Vec<NodeId>> {
         let mut dependents = vec![Vec::new(); self.keys.len()];
         for (node, dependencies) in self.dependencies.iter().enumerate() {
             for &dependency in dependencies {
                 dependents[dependency].push(node);
+            }
+        }
+        dependents
+    }
+
+    /// Whether any of `nodes` is a method that is only reached by accessing an attribute with
+    /// its name. When none of the nodes reached by a change is, [`Graph::taint`] is exact.
+    pub(super) fn has_methods(&self, taint: &Taint) -> bool {
+        self.methods
+            .attribute
+            .keys()
+            .any(|&method| taint.tainted[method])
+    }
+
+    /// The methods `node` may reach by the attributes it accesses, whatever their classes.
+    fn accessed_methods(&self, node: NodeId) -> Vec<NodeId> {
+        let methods = &self.methods.by_attribute;
+        if self.accesses_any.contains(&node) {
+            return self.methods.attribute.keys().copied().collect();
+        }
+        let of_classes = self
+            .methods
+            .accessed_classes
+            .get(&node)
+            .into_iter()
+            .flatten()
+            .filter_map(|class| self.methods.of_class.get(class))
+            .flatten()
+            .map(|&(_, method)| method);
+        self.accessed[node]
+            .iter()
+            .filter_map(|attribute| methods.get(attribute))
+            .flatten()
+            .map(|&(_, method)| method)
+            .chain(of_classes)
+            .collect()
+    }
+
+    /// Find which of the sets of nodes in `roots` reach each node, starting from the nodes of
+    /// each set together. A method is reached from roots reaching both its class and an
+    /// access of an attribute with its name.
+    pub(super) fn reach(&self, roots: &[Vec<NodeId>]) -> Reach {
+        let words = roots.len().div_ceil(64).max(1);
+        let mut bits = vec![0u64; self.keys.len() * words];
+        // The roots reaching an access of each attribute, and of attributes that are not
+        // known.
+        let mut accessing: HashMap<AttributeId, Vec<u64>> = HashMap::new();
+        let mut accessing_any = vec![0u64; words];
+        // The roots reaching an access of the attributes of each class that are not known.
+        let mut accessing_class: HashMap<NodeId, Vec<u64>> = HashMap::new();
+        let mut queue = VecDeque::new();
+        let mut is_queued = vec![false; self.keys.len()];
+        for (root, nodes) in roots.iter().enumerate() {
+            for &node in nodes {
+                bits[node * words + root / 64] |= 1 << (root % 64);
+                if !is_queued[node] {
+                    is_queued[node] = true;
+                    queue.push_back(node);
+                }
+            }
+        }
+
+        let mut current = vec![0u64; words];
+        let mut reaching = vec![0u64; words];
+        // Methods to look at again, as their class or an access of their attribute was
+        // reached by more roots.
+        let mut pending: Vec<(NodeId, NodeId, AttributeId)> = Vec::new();
+        while let Some(node) = queue.pop_front() {
+            is_queued[node] = false;
+            current.copy_from_slice(&bits[node * words..(node + 1) * words]);
+            for &dependency in &self.dependencies[node] {
+                if add_bits(&mut bits, dependency * words, &current) && !is_queued[dependency] {
+                    is_queued[dependency] = true;
+                    queue.push_back(dependency);
+                }
+            }
+            for &(attribute, method) in self.methods.of_class.get(&node).into_iter().flatten() {
+                pending.push((node, method, attribute));
+            }
+            for &attribute in &self.accessed[node] {
+                let Some(methods) = self.methods.by_attribute.get(&attribute) else {
+                    continue;
+                };
+                let accessing = accessing
+                    .entry(attribute)
+                    .or_insert_with(|| vec![0u64; words]);
+                if add_bits(accessing, 0, &current) {
+                    pending.extend(
+                        methods
+                            .iter()
+                            .map(|&(class, method)| (class, method, attribute)),
+                    );
+                }
+            }
+            for &class in self
+                .methods
+                .accessed_classes
+                .get(&node)
+                .into_iter()
+                .flatten()
+            {
+                let accessing = accessing_class
+                    .entry(class)
+                    .or_insert_with(|| vec![0u64; words]);
+                if add_bits(accessing, 0, &current) {
+                    let methods = self.methods.of_class.get(&class).into_iter().flatten();
+                    pending.extend(methods.map(|&(attribute, method)| (class, method, attribute)));
+                }
+            }
+            if self.accesses_any.contains(&node) && add_bits(&mut accessing_any, 0, &current) {
+                for (&attribute, methods) in &self.methods.by_attribute {
+                    pending.extend(
+                        methods
+                            .iter()
+                            .map(|&(class, method)| (class, method, attribute)),
+                    );
+                }
+            }
+            for (class, method, attribute) in pending.drain(..) {
+                let accessing = accessing.get(&attribute);
+                let accessing_class = accessing_class.get(&class);
+                for word in 0..words {
+                    let named = accessing.map_or(0, |accessing| accessing[word]);
+                    let of_class = accessing_class.map_or(0, |accessing| accessing[word]);
+                    reaching[word] =
+                        bits[class * words + word] & (named | of_class | accessing_any[word]);
+                }
+                if add_bits(&mut bits, method * words, &reaching) && !is_queued[method] {
+                    is_queued[method] = true;
+                    queue.push_back(method);
+                }
+            }
+        }
+
+        let mut accessors: HashMap<AttributeId, Vec<NodeId>> = HashMap::new();
+        for (node, accessed) in self.accessed.iter().enumerate() {
+            for &attribute in accessed {
+                if self.methods.by_attribute.contains_key(&attribute) {
+                    accessors.entry(attribute).or_default().push(node);
+                }
+            }
+        }
+        Reach {
+            words,
+            bits,
+            dependents: self.dependents(),
+            accessors,
+        }
+    }
+
+    /// Propagate changes from the changed nodes to the nodes depending on them among those
+    /// the roots numbered `root` reach, stopping at `target` when it is given.
+    pub(super) fn taint_within(
+        &self,
+        reach: &Reach,
+        root: usize,
+        seeds: &[NodeId],
+        target: Option<NodeId>,
+    ) -> Taint {
+        let mut tainted = vec![false; self.keys.len()];
+        let mut via = vec![None; self.keys.len()];
+        let mut queue = VecDeque::new();
+        for &seed in seeds {
+            if !tainted[seed] && reach.has(seed, root) {
+                tainted[seed] = true;
+                queue.push_back(seed);
+            }
+        }
+        while let Some(node) = queue.pop_front() {
+            if Some(node) == target {
+                break;
+            }
+            // A method is depended on by the code accessing an attribute with its name.
+            let attribute = self.methods.attribute.get(&node);
+            let accessors = attribute
+                .and_then(|attribute| reach.accessors.get(attribute))
+                .into_iter()
+                .flatten();
+            let any = self.accesses_any.iter().filter(|_| attribute.is_some());
+            let of_class = self
+                .methods
+                .class
+                .get(&node)
+                .and_then(|class| self.methods.class_accessors.get(class))
+                .into_iter()
+                .flatten();
+            let dependents = reach.dependents[node].iter();
+            for &dependent in dependents.chain(accessors).chain(of_class).chain(any) {
+                if !tainted[dependent] && reach.has(dependent, root) {
+                    tainted[dependent] = true;
+                    via[dependent] = Some(node);
+                    queue.push_back(dependent);
+                }
+            }
+        }
+        Taint { tainted, via }
+    }
+
+    /// Propagate changes from the changed nodes to everything depending on them. This marks the
+    /// same nodes as following the dependencies of every node to a changed node, taking all
+    /// code reaching a class to depend on all of its methods. That is more than the code
+    /// reaching a method: [`Graph::reach`] tells which code does.
+    pub(super) fn taint(&self, seeds: &[NodeId]) -> Taint {
+        let mut dependents = self.dependents();
+        for (&class, methods) in &self.methods.of_class {
+            for &(_, method) in methods {
+                dependents[method].push(class);
             }
         }
         let mut tainted = vec![false; self.keys.len()];
@@ -1482,29 +2727,42 @@ impl Workspace {
             graph.changed_nodes(file, &mut seeds);
         }
 
-        let Taint { tainted, .. } = graph.taint(&seeds);
+        let taint = graph.taint(&seeds);
+
+        // The nodes of each member that are looked at.
+        let mut nodes = vec![Vec::new(); self.members.len()];
+        for node in 0..graph.dependencies.len() {
+            if let Some(module) = graph.module_of(node) {
+                let module = &graph.modules[module];
+                if is_selected(&module.path) {
+                    nodes[module.member].push(node);
+                }
+            }
+        }
+        // A change reaching a method only affects the members that reach the class of the
+        // method and an access of an attribute with its name, from their own code together.
+        let reach = graph.has_methods(&taint).then(|| graph.reach(&nodes));
 
         let mut affected = changed_members.clone();
         let mut affected_by = vec![BTreeSet::new(); self.members.len()];
-        for (node, dependencies) in graph.dependencies.iter().enumerate() {
-            let Some(module) = graph.module_of(node) else {
-                continue;
-            };
-            let module = &graph.modules[module];
-            if !is_selected(&module.path) {
-                continue;
-            }
-            let member = module.member;
-            if tainted[node] {
-                affected[member] = true;
-            }
-            for &dependency in dependencies {
-                if tainted[dependency]
-                    && let Some(dependency_module) = graph.module_of(dependency)
-                    && graph.modules[dependency_module].member != member
-                {
-                    let dependency_member = graph.modules[dependency_module].member;
-                    affected_by[member].insert(self.members[dependency_member].name.clone());
+        for (member, nodes) in nodes.iter().enumerate() {
+            let within = reach
+                .as_ref()
+                .map(|reach| graph.taint_within(reach, member, &seeds, None));
+            let tainted = &within.as_ref().unwrap_or(&taint).tainted;
+            for &node in nodes {
+                if tainted[node] {
+                    affected[member] = true;
+                }
+                let methods = within.iter().flat_map(|_| graph.accessed_methods(node));
+                for dependency in graph.dependencies[node].iter().copied().chain(methods) {
+                    if tainted[dependency]
+                        && let Some(dependency_module) = graph.module_of(dependency)
+                        && graph.modules[dependency_module].member != member
+                    {
+                        let dependency_member = graph.modules[dependency_module].member;
+                        affected_by[member].insert(self.members[dependency_member].name.clone());
+                    }
                 }
             }
         }

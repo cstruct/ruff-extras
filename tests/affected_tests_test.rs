@@ -99,7 +99,7 @@ fn follows_imports_inside_functions_and_classes() {
     assert_eq!(
         node_ids(&result),
         [
-            "packages/shop/tests/test_cart.py::test_empty",
+            // Not `test_empty`, which creates a `Cart` and never calls `total`.
             "packages/shop/tests/test_cart.py::test_total",
             // Both tests of the class.
             "packages/shop/tests/test_cart.py::TestDiscount",

@@ -3271,9 +3271,15 @@ pub(super) fn add_api_edges(graph_mut: &mut Graph) {
                 && let Some(method) = &scope.method_of
                 && !method.name.starts_with("__")
             {
-                let class = from;
-                from = NodeKey::ClientMethod(module, format!("{}.{}", method.class, method.name));
-                edges.push((from.clone(), class));
+                // The method is a symbol of its own when its class is at the top level of the
+                // module.
+                let symbol = format!("{}.{}", method.class, method.name);
+                let code = match graph.bound[module].contains(&symbol) {
+                    true => NodeKey::Symbol(module, symbol.clone()),
+                    false => from,
+                };
+                from = NodeKey::ClientMethod(module, symbol);
+                edges.push((from.clone(), code));
             }
             // The clients that may send any request.
             let mut unbounded: Vec<Client> = Vec::new();

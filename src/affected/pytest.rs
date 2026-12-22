@@ -19,8 +19,11 @@ use std::path::{Path, PathBuf};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, Stmt, StmtClassDef, StmtFunctionDef};
 
-use super::imports::{Graph, ModuleId, NodeId, NodeKey};
+use super::imports::{Graph, ModuleId, NodeId, NodeKey, Taint};
 use super::{ChangedFile, Workspace, fastapi};
+
+/// How many tests are followed to what they reach at once. More take more memory.
+const ROOTS_AT_ONCE: usize = 512;
 
 /// A test affected by a change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1040,13 +1043,51 @@ impl Workspace {
         let taint = graph.taint(&seeds);
         let changed: HashSet<NodeId> = seeds.iter().copied().collect();
 
+        // Per test, the nodes leading from it to a change, when it is affected.
+        let follow = |taint: &Taint, from: NodeId| {
+            let mut way = Vec::new();
+            let mut node = from;
+            while let Some(dependency) = taint.via[node] {
+                way.push(dependency);
+                node = dependency;
+            }
+            way
+        };
+        let mut ways: Vec<Option<Vec<NodeId>>> = vec![None; tests.len()];
+        let candidates: Vec<usize> = (0..tests.len())
+            .filter(|&test| taint.tainted[tests[test].node])
+            .collect();
+        if graph.has_methods(&taint) {
+            // A change reaching a method only affects the tests that reach the class of the
+            // method and an access of an attribute with its name.
+            for candidates in candidates.chunks(ROOTS_AT_ONCE) {
+                let roots: Vec<_> = candidates
+                    .iter()
+                    .map(|&test| vec![tests[test].node])
+                    .collect();
+                let reach = graph.reach(&roots);
+                for (root, &test) in candidates.iter().enumerate() {
+                    if !seeds.iter().any(|&seed| reach.has(seed, root)) {
+                        continue;
+                    }
+                    let node = tests[test].node;
+                    let within = graph.taint_within(&reach, root, &seeds, Some(node));
+                    ways[test] = Some(follow(&within, node));
+                }
+            }
+        } else {
+            for test in candidates {
+                ways[test] = Some(follow(&taint, tests[test].node));
+            }
+        }
+
         // Per file, the names of all tests and whether each is affected.
         let mut files: BTreeMap<&Path, Vec<(&TestItem, bool)>> = BTreeMap::new();
         let mut affected = Vec::new();
-        for test in &tests {
+        for (test, way) in tests.iter().zip(&ways) {
             let module = &graph.modules[test.module];
             let item = &module.pytest.items[test.item];
-            let is_affected = taint.tainted[test.node];
+            let is_affected = way.is_some();
             files
                 .entry(&module.path)
                 .or_default()
@@ -1057,14 +1098,15 @@ impl Workspace {
                 continue;
             }
             let is_changed = test.own.iter().any(|node| changed.contains(node));
-            let mut trace = Vec::new();
-            let mut node = test.node;
-            while let Some(dependency) = taint.via[node]
-                && !is_changed
-            {
-                trace.push(graph.explain(dependency));
-                node = dependency;
-            }
+            let mut trace: Vec<_> = way
+                .iter()
+                .flatten()
+                .filter(|_| !is_changed)
+                .map(|&node| graph.explain(node))
+                .collect();
+            // A method of a client class is followed both as the requests it sends and as
+            // its code.
+            trace.dedup();
             affected.push(AffectedTest {
                 file: module.path.clone(),
                 name: item.name.clone(),

@@ -494,8 +494,5 @@ fn methods_of_client_classes_affect_the_tests_calling_them() {
         .iter()
         .find(|test| test.name == "test_patch_item")
         .unwrap();
-    assert_eq!(
-        patch.trace,
-        ["lib.testing:ApiClient.with_token", "lib.testing:ApiClient"]
-    );
+    assert_eq!(patch.trace, ["lib.testing:ApiClient.with_token"]);
 }
