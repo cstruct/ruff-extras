@@ -1,0 +1,34 @@
+# Contributing
+
+Before contributing, install the git hooks:
+
+```bash
+cargo install hk
+hk install
+```
+
+This ensures all commits pass linting and tests.
+
+GitHub Actions runs tests on Linux and macOS for pull requests and pushes to `main`.
+The Linux job also checks formatting and runs Clippy with warnings treated as errors.
+Windows CI and release binaries are currently disabled because several integration tests fail
+on that platform.
+CI and release builds use `nightly-2026-04-11`, since the project requires nightly Rust.
+Keep the toolchain versions in both workflows in sync when updating them.
+
+## Releasing
+
+1. Update the package version in `Cargo.toml` and regenerate `Cargo.lock` with `cargo check`.
+2. Commit and push the version change and wait for CI to pass.
+3. Create and push a tag matching the package version, for example:
+
+   ```bash
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+The release workflow verifies the tag, reruns CI, and builds and smoke-tests binaries for all
+platforms listed in the [README](../README.md#installation). Once every job succeeds, it publishes a GitHub release with generated
+release notes, `.tar.gz` archives for Linux/macOS, and `SHA256SUMS`.
+Each archive contains the executable, README, and license. Versions such as `0.2.0-rc.1` are
+published as prereleases. The workflow uses the built-in `GITHUB_TOKEN`; no extra secret is needed.
