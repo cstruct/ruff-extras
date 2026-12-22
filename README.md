@@ -455,8 +455,11 @@ def test_read_item(client):
   `request`, `stream` and `websocket_connect` on a client. A request depends on the handlers
   of the routes its method and URL match. URLs can be string literals, f-strings,
   concatenations, `str.format` calls and `url_path_for("name")`, and may use string constants,
-  local variables, and functions returning such a string, like `item_url(item_id)`. Values
-  that are not known match any path segment. Absolute URLs to other hosts than the test
+  local variables, and functions returning such a string, like `item_url(item_id)`. The
+  variable of a loop over strings is each of them in turn, when the strings are written out
+  in the loop, or in a list that a name is assigned once and that is only looped over:
+  `paths = ["/a", "/b"]` and `for path in paths:`. Values that are not known match any path
+  segment. Absolute URLs to other hosts than the test
   server are skipped.
 
 A client is tied to the application it is created with, when that is an application at the top

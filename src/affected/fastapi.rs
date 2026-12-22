@@ -84,8 +84,37 @@ enum Part {
         callee: DottedName,
         arguments: Vec<(Slot, Vec<Part>)>,
     },
+    /// One of a number of strings, as the variable of a loop over a list of strings is.
+    OneOf(Vec<Vec<Part>>),
     /// A value that is not known.
     Wildcard,
+}
+
+/// The strings `parts` may be, with one of the strings chosen for each [`Part::OneOf`].
+fn alternatives(parts: &[Part]) -> Vec<Vec<Part>> {
+    let mut all = vec![Vec::new()];
+    for part in parts {
+        match part {
+            // Too many combinations are not told apart.
+            Part::OneOf(options) if all.len() * options.len() <= 64 => {
+                let options: Vec<_> = options
+                    .iter()
+                    .flat_map(|parts| alternatives(parts))
+                    .collect();
+                all = all
+                    .iter()
+                    .flat_map(|start| {
+                        options
+                            .iter()
+                            .map(move |option| [&start[..], option].concat())
+                    })
+                    .collect();
+            }
+            Part::OneOf(_) => all.iter_mut().for_each(|all| all.push(Part::Wildcard)),
+            part => all.iter_mut().for_each(|all| all.push(part.clone())),
+        }
+    }
+    all
 }
 
 /// The URL of a request.
@@ -304,6 +333,8 @@ pub(super) struct ApiInfo {
     includes: Vec<Include>,
     /// String constants at the top level of the module.
     constants: HashMap<String, Vec<Part>>,
+    /// Lists of strings at the top level of the module that are only looped over.
+    string_lists: HashMap<String, Vec<Vec<Part>>>,
     /// The classes at the top level of the module.
     classes: HashMap<String, Class>,
     /// Names bound at the top level of the module that may hold a client.
@@ -809,6 +840,64 @@ impl AssignedNames {
     }
 }
 
+/// Finds the names that are assigned once and otherwise only looped over, like `paths` in
+/// `paths = ["/a", "/b"]` followed by `for path in paths:`. Such a name holds what it is
+/// assigned wherever it is looped over.
+#[derive(Default)]
+struct LoopedNames {
+    assignments: HashMap<String, usize>,
+    used: HashSet<String>,
+}
+
+impl<'ast> Visitor<'ast> for LoopedNames {
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        match stmt {
+            Stmt::For(for_stmt) if for_stmt.iter.is_name_expr() => {
+                self.visit_expr(&for_stmt.target);
+                self.visit_body(&for_stmt.body);
+                self.visit_body(&for_stmt.orelse);
+            }
+            _ => visitor::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_comprehension(&mut self, comprehension: &'ast ruff_python_ast::Comprehension) {
+        if !comprehension.iter.is_name_expr() {
+            self.visit_expr(&comprehension.iter);
+        }
+        self.visit_expr(&comprehension.target);
+        for condition in &comprehension.ifs {
+            self.visit_expr(condition);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if let Expr::Name(name) = expr {
+            match name.ctx {
+                ExprContext::Load => {
+                    self.used.insert(name.id.to_string());
+                }
+                _ => *self.assignments.entry(name.id.to_string()).or_default() += 1,
+            }
+        }
+        visitor::walk_expr(self, expr);
+    }
+}
+
+impl LoopedNames {
+    fn of(body: &[Stmt]) -> HashSet<String> {
+        let mut names = Self::default();
+        names.visit_body(body);
+        let used = names.used;
+        names
+            .assignments
+            .into_iter()
+            .filter(|(name, assignments)| *assignments == 1 && !used.contains(name))
+            .map(|(name, _)| name)
+            .collect()
+    }
+}
+
 /// Searches the code of a scope for routes, clients and requests.
 struct Scanner<'i> {
     info: &'i mut ApiInfo,
@@ -817,6 +906,10 @@ struct Scanner<'i> {
     candidates: HashSet<String>,
     /// Strings assigned to local names.
     strings: HashMap<String, Vec<Part>>,
+    /// The names of the scope that are assigned once and otherwise only looped over.
+    looped: HashSet<String>,
+    /// Lists of strings assigned to those names.
+    string_lists: HashMap<String, Vec<Vec<Part>>>,
     /// Routers created in the scope.
     routers: HashMap<String, Router>,
     /// Whether the scope is the body of a class, where assigned names become attributes that
@@ -1265,6 +1358,36 @@ impl Scanner<'_> {
         }
     }
 
+    /// The strings in `value`, when it is a list, tuple or set of strings written out.
+    fn string_list(&self, value: &Expr) -> Option<Vec<Vec<Part>>> {
+        let elements = match value {
+            Expr::List(list) => &list.elts,
+            Expr::Tuple(tuple) => &tuple.elts,
+            Expr::Set(set) => &set.elts,
+            _ => return None,
+        };
+        (!elements.is_empty() && elements.iter().all(is_string_expr)).then(|| {
+            elements
+                .iter()
+                .map(|element| self.string_parts(element))
+                .collect()
+        })
+    }
+
+    /// Record that `name` is each of `strings` in turn, as the variable of a loop over them.
+    fn loop_over(&mut self, name: &str, strings: Vec<Vec<Part>>) {
+        let parts = match strings.as_slice() {
+            [parts] => parts.clone(),
+            _ => vec![Part::OneOf(strings)],
+        };
+        // A name that is also assigned something else is not known.
+        let parts = match self.strings.get(name) {
+            Some(known) if *known != parts => vec![Part::Wildcard],
+            _ => parts,
+        };
+        self.strings.insert(name.to_string(), parts);
+    }
+
     /// Record an expression that may be a client and is not assigned to a name.
     fn unbound(&mut self, expr: ClientExpr) {
         if !self.scope.unbound.contains(&expr) {
@@ -1284,6 +1407,18 @@ impl Scanner<'_> {
 
     /// Handle `name = value`.
     fn bind(&mut self, name: &str, value: &Expr) {
+        // `paths = ["/a", "/b"]`, which the requests of `for path in paths:` are sent to.
+        if self.looped.contains(name)
+            && let Some(strings) = self.string_list(value)
+        {
+            if self.is_module() {
+                self.info
+                    .string_lists
+                    .insert(name.to_string(), strings.clone());
+            }
+            self.string_lists.insert(name.to_string(), strings);
+            return;
+        }
         match strip_await(value) {
             Expr::Call(call) => {
                 if !self.is_module()
@@ -1368,7 +1503,22 @@ impl<'ast> Visitor<'ast> for Scanner<'_> {
                     Expr::List(list) => Some(&list.elts),
                     _ => None,
                 };
+                // The strings looped over: written out, or held by a name that is only
+                // assigned them.
+                let strings = match &*for_stmt.iter {
+                    Expr::Name(list) => {
+                        let list = list.id.as_str();
+                        let of_module = (!self.scope.locals.contains(list))
+                            .then(|| self.info.string_lists.get(list))
+                            .flatten();
+                        self.string_lists.get(list).or(of_module).cloned()
+                    }
+                    iterated => self.string_list(iterated),
+                };
                 match (&*for_stmt.target, values) {
+                    (Expr::Name(target), _) if strings.is_some() => {
+                        self.loop_over(target.id.as_str(), strings.unwrap_or_default());
+                    }
                     (Expr::Name(target), Some(values)) => {
                         for value in values {
                             self.bind(target.id.as_str(), value);
@@ -1527,6 +1677,8 @@ impl ApiInfo {
             scope: Scope::default(),
             candidates: HashSet::new(),
             strings: HashMap::new(),
+            looped: LoopedNames::of(body),
+            string_lists: HashMap::new(),
             routers: HashMap::new(),
             is_class_body: false,
             parameters: HashSet::new(),
@@ -1736,6 +1888,8 @@ impl ApiInfo {
             },
             info: self,
             strings: HashMap::new(),
+            looped: LoopedNames::of(&function.body),
+            string_lists: HashMap::new(),
             routers: HashMap::new(),
             is_class_body: false,
             depth: 0,
@@ -1768,6 +1922,8 @@ impl ApiInfo {
             info: self,
             candidates: HashSet::new(),
             strings: HashMap::new(),
+            looped: HashSet::new(),
+            string_lists: HashMap::new(),
             routers: HashMap::new(),
             is_class_body: true,
             parameters: HashSet::new(),
@@ -3067,6 +3223,12 @@ fn resolve_parts(graph: &Graph, module: ModuleId, parts: &[Part], depth: usize) 
     for part in parts {
         match part {
             Part::Literal(_) | Part::Wildcard => resolved.push(part.clone()),
+            Part::OneOf(options) => resolved.push(Part::OneOf(
+                options
+                    .iter()
+                    .map(|parts| resolve_parts(graph, module, parts, depth + 1))
+                    .collect(),
+            )),
             // What callers pass is not followed.
             Part::Parameter(_) => resolved.push(Part::Wildcard),
             Part::Name(name) => {
@@ -3297,7 +3459,7 @@ pub(super) fn add_api_edges(graph_mut: &mut Graph) {
                     edges.push((from.clone(), method));
                 }
                 let method = request.method.as_deref();
-                let path = match &request.url {
+                let paths: Vec<_> = match &request.url {
                     Url::RouteName(name) => {
                         requests = true;
                         for served in served.iter().filter(|served| served.route.name == *name) {
@@ -3308,24 +3470,28 @@ pub(super) fn add_api_edges(graph_mut: &mut Graph) {
                         }
                         continue;
                     }
-                    Url::Parts(parts) => {
-                        request_path(&resolve_parts(graph, module, parts, 0), client.rooted)
-                    }
+                    // Requests to other hosts are not served by the application.
+                    Url::Parts(parts) => alternatives(&resolve_parts(graph, module, parts, 0))
+                        .iter()
+                        .filter_map(|parts| request_path(parts, client.rooted))
+                        .collect(),
                 };
-                // Requests to other hosts are not served by the application.
-                let Some(path) = path else {
-                    continue;
-                };
-                requests = true;
-                if !path.rooted && path.segments.is_empty() {
+                requests |= !paths.is_empty();
+                if paths
+                    .iter()
+                    .any(|path| !path.rooted && path.segments.is_empty())
+                {
                     unbounded.push(client);
                     continue;
                 }
-                for served in &served {
+                for (served, path) in served
+                    .iter()
+                    .flat_map(|served| paths.iter().map(move |path| (served, path)))
+                {
                     if method_matches(method, served.route.methods.as_deref())
                         && (served.paths.is_empty()
                             || served.paths.iter().any(|route| {
-                                path_matches(&path, route)
+                                path_matches(path, route)
                                     && match (&client.apps, &route.app) {
                                         (Some(apps), Some(app)) => apps.contains(app),
                                         _ => true,
@@ -3523,10 +3689,59 @@ pub(super) fn route_table_changed(graph: &Graph, changed_files: &[ChangedFile]) 
 
 #[cfg(test)]
 mod tests {
+    use ruff_python_ast::PySourceType;
+    use ruff_python_parser::parse_unchecked_source;
+
     use super::{
-        ClientClass, Part, RequestPath, RoutePath, client_class_name, format_placeholders,
-        method_matches, path_matches, request_path, route_segments,
+        ClientClass, LoopedNames, Part, RequestPath, RoutePath, alternatives, client_class_name,
+        format_placeholders, method_matches, path_matches, request_path, route_segments,
     };
+
+    #[test]
+    fn finds_names_that_are_only_looped_over() {
+        let source = "\
+paths = ['/a', '/b']
+changed = ['/a']
+changed.append('/b')
+passed = ['/a']
+twice = ['/a']
+twice = ['/b']
+for path in paths:
+    send(path)
+urls = [path for path in paths]
+for path in changed:
+    send(path)
+for path in twice:
+    send(path)
+send(passed)
+";
+        let parsed = parse_unchecked_source(source, PySourceType::Python);
+        let mut names: Vec<_> = LoopedNames::of(&parsed.syntax().body).into_iter().collect();
+        names.sort_unstable();
+        // `path` is assigned by every loop, and `urls` is never used.
+        assert_eq!(names, ["paths", "urls"]);
+    }
+
+    #[test]
+    fn chooses_one_of_the_strings_a_part_may_be() {
+        let parts = [
+            literal("/v1"),
+            Part::OneOf(vec![
+                vec![literal("/a")],
+                vec![literal("/b"), Part::Wildcard],
+            ]),
+        ];
+        assert_eq!(
+            alternatives(&parts),
+            [
+                vec![literal("/v1"), literal("/a")],
+                vec![literal("/v1"), literal("/b"), Part::Wildcard],
+            ]
+        );
+        // Too many combinations are left as a value that is not known.
+        let many = Part::OneOf((0..65).map(|_| vec![literal("/a")]).collect());
+        assert_eq!(alternatives(&[many]), [vec![Part::Wildcard]]);
+    }
 
     fn literal(text: &str) -> Part {
         Part::Literal(text.to_string())

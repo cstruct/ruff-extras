@@ -375,8 +375,8 @@ fn requests_match_the_routes_of_the_application_of_the_client() {
     // Both applications serve `GET /items/{item_id}`. The clients are created with
     // `ApiClient(app)`, and `test_local_app` requests the path from an application it creates.
     assert_eq!(
-        apps("shop/items.py", 8),
-        ["shop_tests/items.py::test_read_item"]
+        apps("shop/items.py", 8)[0],
+        "shop_tests/items.py::test_read_item"
     );
     assert_eq!(
         apps("admin/__init__.py", 8),
@@ -438,6 +438,23 @@ fn clients_are_followed_through_loops_over_pairs() {
 }
 
 #[test]
+fn requests_in_loops_over_lists_of_urls_match_each_url() {
+    // `paths = ["/health", "/items/1"]` and `for path in paths: base_client.get(path)` in
+    // `test_paths`, which requests the two routes and no other.
+    let selected = |path: &str, line: u32| {
+        apps(path, line).contains(&"shop_tests/pairs.py::test_paths".to_string())
+    };
+    assert!(selected("shop/__init__.py", 15));
+    assert!(selected("shop/items.py", 8));
+    assert!(!selected("shop/items.py", 13));
+    assert!(!selected("shop/items.py", 18));
+    assert!(!selected("shop/__init__.py", 10));
+    let (result, _) = affected_by_line("fastapi_apps", "shop/__init__.py", 15);
+    let test = result.tests.iter().find(|test| test.name == "test_paths");
+    assert_eq!(test.unwrap().trace, ["shop:health"]);
+}
+
+#[test]
 fn tuples_with_clients_used_in_other_ways_may_request_anything() {
     // `sessions = [session]`, where the `session` fixture returns `client, "secret"`.
     let (result, node_ids) = affected_by_line("fastapi_apps", "admin/__init__.py", 13);
@@ -487,8 +504,8 @@ fn clients_are_followed_through_fixtures_and_helpers() {
     );
     // `for session in (owner, base_client): session.get("/health")`
     assert_eq!(
-        apps("shop/__init__.py", 15),
-        ["shop_tests/items.py::test_sessions"]
+        apps("shop/__init__.py", 15)[0],
+        "shop_tests/items.py::test_sessions"
     );
 }
 

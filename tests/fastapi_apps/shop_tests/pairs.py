@@ -28,3 +28,11 @@ async def test_returned(base_client):
 async def test_looped(base_client):
     for client, item in ((await login(base_client), 1), (base_client, 2)):
         assert (await client.put(f"/items/{item}")).json()["replaced"]
+
+
+async def test_paths(base_client):
+    paths = ["/health", "/items/1"]
+    for path in paths:
+        assert (await base_client.get(path)).status_code == 200
+    for path in paths:
+        assert (await base_client.head(path)).status_code == 405
