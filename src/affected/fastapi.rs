@@ -1326,18 +1326,6 @@ impl Scanner<'_> {
         }
     }
 
-    /// Handle `for name in (values...)`.
-    fn iterate(&mut self, name: &str, values: &[Expr]) {
-        for value in values {
-            match value {
-                Expr::Name(other) if self.is_candidate(other.id.as_str()) => {
-                    self.assign(name, ClientExpr::Name(other.id.to_string()));
-                }
-                other => self.visit_expr(other),
-            }
-        }
-    }
-
     /// Handle a value returned or yielded by the scope.
     fn returned(&mut self, value: &Expr) {
         if let Some(expr) = self.value(value) {
@@ -1371,17 +1359,32 @@ impl<'ast> Visitor<'ast> for Scanner<'_> {
                 value => self.visit_expr(value),
             },
             // `for session in (owner, viewer):` names each of the clients in turn.
+            // Looping over values written out assigns each of them in turn:
+            // `for session in (owner, viewer):` names each of the clients, and
+            // `for session, user in ((owner, bob), (viewer, alice)):` the clients in the pairs.
             Stmt::For(for_stmt) => {
-                match (&*for_stmt.target, &*for_stmt.iter) {
-                    (Expr::Name(target), Expr::Tuple(tuple)) => {
-                        self.iterate(target.id.as_str(), &tuple.elts);
+                let values = match &*for_stmt.iter {
+                    Expr::Tuple(tuple) => Some(&tuple.elts),
+                    Expr::List(list) => Some(&list.elts),
+                    _ => None,
+                };
+                match (&*for_stmt.target, values) {
+                    (Expr::Name(target), Some(values)) => {
+                        for value in values {
+                            self.bind(target.id.as_str(), value);
+                        }
                     }
-                    (Expr::Name(target), Expr::List(list)) => {
-                        self.iterate(target.id.as_str(), &list.elts);
+                    (
+                        Expr::Tuple(ExprTuple { elts, .. }) | Expr::List(ExprList { elts, .. }),
+                        Some(values),
+                    ) if elts.iter().all(Expr::is_name_expr) => {
+                        for value in values {
+                            self.unpack(elts, value);
+                        }
                     }
-                    (target, iter) => {
+                    (target, _) => {
                         self.visit_expr(target);
-                        self.visit_expr(iter);
+                        self.visit_expr(&for_stmt.iter);
                     }
                 }
                 self.visit_body(&for_stmt.body);

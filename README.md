@@ -443,7 +443,8 @@ def test_read_item(client):
   created with an `app` or `transport` argument or a `base_url` on a test host, and of their
   subclasses in the workspace. Clients created without those send their requests over the
   network, to other services, and are not followed. A client is followed from where it is
-  created: through assignments (also by `with ... as` and `for ... in (a, b)`), fixtures
+  created: through assignments (also by `with ... as`, `for ... in (a, b)` and
+  `for client, user in ((a, bob), (b, alice))`), fixtures
   returning or yielding it, functions it is passed to and returned from, `cast`, and methods
   returning a client such as `client.with_token(token)`. A client in a tuple is followed too,
   when a fixture or function returns `client, token` and the tuple is unpacked, as in

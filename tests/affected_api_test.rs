@@ -413,11 +413,28 @@ fn clients_are_followed_through_tuples() {
     );
     let (result, _) = affected_by_line("fastapi_apps", "shop/items.py", 18);
     assert_eq!(result.tests[0].trace, ["shop.items:delete_item"]);
-    // `session[0].put("/items/1")`
+    // `session[0].put("/items/1")` in `test_indexed`.
     assert_eq!(
-        apps("shop/items.py", 23),
-        ["shop_tests/pairs.py::test_indexed"]
+        apps("shop/items.py", 23)[0],
+        "shop_tests/pairs.py::test_indexed"
     );
+}
+
+#[test]
+fn clients_are_followed_through_loops_over_pairs() {
+    // `for client, item in ((await login(base_client), 1), (base_client, 2)):` and
+    // `client.put(f"/items/{item}")` in `test_looped`.
+    let (result, node_ids) = affected_by_line("fastapi_apps", "shop/items.py", 23);
+    assert_eq!(
+        node_ids,
+        [
+            "shop_tests/pairs.py::test_indexed",
+            "shop_tests/pairs.py::test_looped"
+        ]
+    );
+    assert_eq!(result.tests[1].trace, ["shop.items:put_item"]);
+    // The test requests no other route of the application.
+    assert!(!apps("shop/items.py", 18).contains(&"shop_tests/pairs.py::test_looped".to_string()));
 }
 
 #[test]
@@ -465,6 +482,7 @@ fn clients_are_followed_through_fixtures_and_helpers() {
             "shop_tests/items.py::test_read_item",
             "shop_tests/items.py::test_patch_item",
             "shop_tests/items.py::test_sessions",
+            "shop_tests/pairs.py::test_looped",
         ]
     );
     // `for session in (owner, base_client): session.get("/health")`
