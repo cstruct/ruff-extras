@@ -386,7 +386,7 @@ fn requests_match_the_routes_of_the_application_of_the_client() {
 
 #[test]
 fn methods_of_a_client_that_are_not_called_may_request_anything() {
-    // `send = {"get": client.get, "head": client.head}` and `send[method]("/health")`: the
+    // `send = client.get if method == "get" else client.head` and `send("/health")`: the
     // test depends on all routes of the application of the client, and on no other.
     assert_eq!(
         apps("admin/__init__.py", 13)[0],
@@ -479,7 +479,7 @@ fn requests_of_parametrized_tests_match_each_value() {
 fn clients_and_urls_are_followed_through_comprehensions() {
     // `[await client.get(TAGS) for client in (base_client, base_client)]`
     assert_eq!(
-        apps("shop/items.py", 28),
+        apps("shop/items.py", 28)[..2],
         [
             "shop_tests/urls.py::test_comprehension",
             "shop_tests/urls.py::test_constant_in_list"
@@ -497,8 +497,8 @@ fn a_name_assigned_several_urls_is_any_of_them() {
         "shop_tests/urls.py::test_constant_in_list",
         "shop_tests/urls.py::test_indexed_list",
     ];
-    assert_eq!(apps("shop/items.py", 33), both);
-    assert_eq!(apps("shop/items.py", 38), both);
+    assert_eq!(apps("shop/items.py", 33)[..2], both);
+    assert_eq!(apps("shop/items.py", 38)[..2], both);
     // None of them requests a route that cannot be told.
     for line in [8, 13, 18, 23] {
         let selected = apps("shop/items.py", line);
@@ -507,6 +507,74 @@ fn a_name_assigned_several_urls_is_any_of_them() {
             "{selected:?}"
         );
     }
+}
+
+/// The tests of `shop_tests/urls.py` requesting the tags, price and stock of an item, by the
+/// lines of the handlers in `shop/items.py`.
+fn url_tests(line: u32) -> Vec<String> {
+    apps("shop/items.py", line)
+        .into_iter()
+        .filter_map(|id| Some(id.strip_prefix("shop_tests/urls.py::")?.to_string()))
+        .collect()
+}
+
+#[test]
+fn a_url_chosen_by_a_condition_is_either_of_the_urls() {
+    // `path = "/items/1/price" if cheap else "/items/1/stock"` in `test_conditional`.
+    let conditional = "test_conditional".to_string();
+    assert!(url_tests(33).contains(&conditional));
+    assert!(url_tests(38).contains(&conditional));
+    assert!(!url_tests(28).contains(&conditional));
+}
+
+#[test]
+fn requests_to_urls_passed_to_functions_are_sent_by_their_callers() {
+    // `test_helper_url` calls `fetch_first(base_client, TAGS)`, which passes the URL on to
+    // `fetch`, which requests it with `client.get(url)`.
+    let helper = "test_helper_url".to_string();
+    assert!(url_tests(28).contains(&helper));
+    assert!(!url_tests(33).contains(&helper));
+    assert!(!url_tests(38).contains(&helper));
+    let (result, _) = affected_by_line("fastapi_apps", "shop/items.py", 28);
+    let test = result.tests.iter().find(|test| test.name == helper);
+    assert_eq!(test.unwrap().trace, ["shop.items:read_tags"]);
+}
+
+#[test]
+fn parametrized_values_may_be_constants_and_sent_with_a_dictionary_of_methods() {
+    // `test_parametrized_constants` is given `("get", TAGS)` and `("get", price_url())`, and
+    // sends `send[method](url)` with `send = {"get": base_client.get, "head": ...}`.
+    let parametrized = "test_parametrized_constants".to_string();
+    assert!(url_tests(28).contains(&parametrized));
+    assert!(url_tests(33).contains(&parametrized));
+    assert!(!url_tests(38).contains(&parametrized));
+}
+
+#[test]
+fn parametrized_arguments_given_as_lazy_fixtures_are_those_fixtures() {
+    // `test_lazy_fixture` is given `lf("base_client")` as `session`, and requests the stock
+    // of an item with it.
+    let lazy = "test_lazy_fixture".to_string();
+    assert!(url_tests(38).contains(&lazy));
+    assert!(!url_tests(33).contains(&lazy));
+    // It depends on the fixture, and so on the class of the client it creates.
+    let (_, node_ids) = affected_by_line("fastapi_apps", "lib/testing.py", 8);
+    assert!(
+        node_ids.contains(&format!("shop_tests/urls.py::{lazy}")),
+        "{node_ids:?}"
+    );
+}
+
+#[test]
+fn parametrized_arguments_are_not_fixtures() {
+    // `test_not_a_fixture` is given `client` by `parametrize`, so it does not use the
+    // fixture of that name, which requests `POST /login`.
+    let selected = apps("shop/__init__.py", 10);
+    assert!(selected.contains(&"shop_tests/items.py::test_read_item".to_string()));
+    assert!(
+        selected.iter().all(|test| !test.contains("urls.py")),
+        "{selected:?}"
+    );
 }
 
 #[test]
@@ -577,8 +645,14 @@ fn clients_sending_requests_over_the_network_are_not_followed() {
 #[test]
 fn methods_of_client_classes_affect_the_tests_calling_them() {
     let (result, node_ids) = affected_by_line("fastapi_apps", "lib/testing.py", 14);
-    // The method is part of the class, which every test with a client depends on.
-    assert_eq!(node_ids.len(), 8);
+    // The method is part of the class, which every test with a client depends on. That is
+    // all tests but `test_not_a_fixture`.
+    assert_eq!(node_ids.len(), 14);
+    assert!(
+        node_ids
+            .iter()
+            .all(|id| !id.ends_with("test_not_a_fixture"))
+    );
     let patch = result
         .tests
         .iter()

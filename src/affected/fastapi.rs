@@ -229,6 +229,9 @@ enum ClientExpr {
     Item(Box<ClientExpr>, usize),
 }
 
+/// The strings passed as arguments of a call.
+type PassedStrings = Vec<(Slot, Vec<Part>)>;
+
 /// The argument of a call a value is passed as.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Slot {
@@ -267,6 +270,13 @@ struct Scope {
     method_of: Option<Method>,
     /// Whether pytest fills in the parameters with fixtures.
     injected: bool,
+    /// The parameters given values by `parametrize` instead.
+    parametrized: Vec<String>,
+    /// Those given a fixture by it, as `lf("name")`: the parameter and the fixture.
+    lazy_fixtures: Vec<(String, String)>,
+    /// The calls of functions of the module and of what it imports, with the strings passed
+    /// as arguments, or `None` when it is not known which arguments are passed.
+    calls: Vec<(DottedName, Option<PassedStrings>)>,
     /// The parameters and the names in their annotations.
     parameters: Vec<(String, Vec<DottedName>)>,
     return_annotation: Vec<DottedName>,
@@ -335,6 +345,10 @@ pub(super) struct ApiInfo {
     constants: HashMap<String, Vec<Part>>,
     /// Lists of strings at the top level of the module that are only looped over.
     string_lists: HashMap<String, Vec<Vec<Part>>>,
+    /// The functions defined at the top level of the module.
+    function_names: HashSet<String>,
+    /// Names of the module used in another way than being called, as in `retry(send)`.
+    values: HashSet<DottedName>,
     /// The classes at the top level of the module.
     classes: HashMap<String, Class>,
     /// Names bound at the top level of the module that may hold a client.
@@ -511,6 +525,11 @@ fn string_parts(expr: &Expr, names: StringNames) -> Vec<Part> {
             parts
         }
         Expr::Await(awaited) => string_parts(&awaited.value, names),
+        // `"/a" if condition else "/b"` is either of the strings.
+        Expr::If(conditional) => vec![Part::OneOf(vec![
+            string_parts(&conditional.body, names),
+            string_parts(&conditional.orelse, names),
+        ])],
         Expr::Name(name) => {
             let name = name.id.as_str();
             match names.strings.get(name) {
@@ -609,6 +628,9 @@ fn is_string_expr(expr: &Expr) -> bool {
         Expr::BinOp(binary) => {
             binary.op == Operator::Add
                 && (is_string_expr(&binary.left) || is_string_expr(&binary.right))
+        }
+        Expr::If(conditional) => {
+            is_string_expr(&conditional.body) || is_string_expr(&conditional.orelse)
         }
         _ => false,
     }
@@ -951,6 +973,9 @@ struct Scanner<'i> {
     looped: HashSet<String>,
     /// Lists of strings assigned to those names.
     string_lists: HashMap<String, Vec<Vec<Part>>>,
+    /// Dictionaries of methods sending requests assigned to those names, like
+    /// `{"get": client.get, "post": client.post}`: the key, client and method of each.
+    senders: HashMap<String, Vec<(String, ClientExpr, String)>>,
     /// Routers created in the scope.
     routers: HashMap<String, Router>,
     /// Whether the scope is the body of a class, where assigned names become attributes that
@@ -982,6 +1007,23 @@ impl Scanner<'_> {
     fn is_candidate(&self, name: &str) -> bool {
         self.candidates.contains(name)
             || (!self.scope.locals.contains(name) && self.info.names.contains(name))
+    }
+
+    /// Whether `name` is a function of the module or a name it imports, and not hidden by a
+    /// local name.
+    fn is_of_module(&self, name: &str) -> bool {
+        !self.scope.locals.contains(name)
+            && (self.info.function_names.contains(name) || self.info.names.contains(name))
+    }
+
+    /// Record that `expr` is used as a value when it is a name of the module, as a function
+    /// passed to other code is.
+    fn note_value(&mut self, expr: &Expr) {
+        if let Some((name, path)) = attribute_path(expr)
+            && self.is_of_module(&name)
+        {
+            self.info.values.insert((name, path));
+        }
     }
 
     /// Whether `name` is the instance a method is called on.
@@ -1167,7 +1209,10 @@ impl Scanner<'_> {
             self.info.routes.push(route);
         }
 
-        if let Some(requests) = self.requests_by_name(call) {
+        if let Some(requests) = self
+            .requests_by_key(call)
+            .or_else(|| self.requests_by_name(call))
+        {
             self.scope.requests.extend(requests);
             self.visit_arguments(&call.arguments);
             return None;
@@ -1251,6 +1296,31 @@ impl Scanner<'_> {
 
     /// Handle the arguments of a call of `callee`, returning the call as an expression.
     fn function_call(&mut self, call: &ExprCall, callee: DottedName) -> ClientExpr {
+        // The strings passed to a function, which may send a request to one of them.
+        if self.is_of_module(&callee.0) {
+            let arguments = &call.arguments;
+            let is_known = !arguments.args.iter().any(Expr::is_starred_expr)
+                && arguments
+                    .keywords
+                    .iter()
+                    .all(|keyword| keyword.arg.is_some());
+            let positional = arguments.args.iter().enumerate();
+            let positional = positional.map(|(position, value)| (Slot::Position(position), value));
+            let keywords = arguments.keywords.iter().filter_map(|keyword| {
+                Some((
+                    Slot::Keyword(keyword.arg.as_ref()?.to_string()),
+                    &keyword.value,
+                ))
+            });
+            let strings = positional
+                .chain(keywords)
+                .map(|(slot, value)| (slot, self.string_parts(value)))
+                .filter(|(_, parts)| *parts != [Part::Wildcard])
+                .collect();
+            self.scope
+                .calls
+                .push((callee.clone(), is_known.then_some(strings)));
+        }
         if callee.1.is_empty() && QUIET_FUNCTIONS.contains(&callee.0.as_str()) {
             for argument in &call.arguments.args {
                 if !matches!(argument, Expr::Name(_)) {
@@ -1324,6 +1394,7 @@ impl Scanner<'_> {
     /// The expression `value` is when it may be a client or a tuple with clients: a name, a
     /// call, a tuple or an element of one. Anything else is searched for clients it uses.
     fn value(&mut self, value: &Expr) -> Option<ClientExpr> {
+        self.note_value(strip_await(value));
         match strip_await(value) {
             Expr::Name(name) if self.is_candidate(name.id.as_str()) => {
                 Some(ClientExpr::Name(name.id.to_string()))
@@ -1407,6 +1478,53 @@ impl Scanner<'_> {
         }
     }
 
+    /// The methods in `value`, when it is a dictionary of methods of clients sending
+    /// requests with strings as keys.
+    fn sender_dict(&self, value: &Expr) -> Option<Vec<(String, ClientExpr, String)>> {
+        let Expr::Dict(dict) = value else {
+            return None;
+        };
+        let senders: Option<Vec<_>> = dict
+            .items
+            .iter()
+            .map(|item| {
+                let key = string_literal(item.key.as_ref()?)?;
+                let (client, path) = attribute_path(&item.value)?;
+                let [method] = path.as_slice() else {
+                    return None;
+                };
+                (self.is_candidate(&client) && is_request_method(method))
+                    .then(|| (key, ClientExpr::Name(client), method.clone()))
+            })
+            .collect();
+        senders.filter(|senders| !senders.is_empty())
+    }
+
+    /// The requests sent by `send[method](url)`, when `send` is a dictionary of methods of
+    /// clients. They are those of the keys `method` may be, or of all keys when it is not
+    /// known.
+    fn requests_by_key(&self, call: &ExprCall) -> Option<Vec<Request>> {
+        let Expr::Subscript(subscript) = &*call.func else {
+            return None;
+        };
+        let Expr::Name(dict) = &*subscript.value else {
+            return None;
+        };
+        let senders = self.senders.get(dict.id.as_str())?;
+        let keys: Option<Vec<String>> = alternatives(&self.string_parts(&subscript.slice))
+            .into_iter()
+            .map(|key| match <[Part; 1]>::try_from(key) {
+                Ok([Part::Literal(key)]) => Some(key),
+                _ => None,
+            })
+            .collect();
+        senders
+            .iter()
+            .filter(|(key, _, _)| keys.as_ref().is_none_or(|keys| keys.contains(key)))
+            .map(|(_, client, method)| self.request(client.clone(), method, call))
+            .collect()
+    }
+
     /// The requests sent by `getattr(client, method)(url)`, when `method` is one of a number
     /// of names that are known, such as the values a test is parametrized with, and each of
     /// them is a method sending a request.
@@ -1432,61 +1550,73 @@ impl Scanner<'_> {
             .collect()
     }
 
-    /// Record the strings the parameters of a test are given by a decorator like
-    /// `@pytest.mark.parametrize(("method", "path"), [("get", "/a"), ("post", "/b")])`.
-    fn parametrize(&mut self, decorator: &Expr) {
+    /// Assign the parameters of a test the values a decorator gives them, when it is one
+    /// like `@pytest.mark.parametrize(("method", "path"), [("get", "/a"), ("post", "/b")])`.
+    /// Returns whether the decorator is one.
+    fn parametrize(&mut self, decorator: &Expr) -> bool {
+        let Some(names) = pytest::parametrized(decorator) else {
+            return false;
+        };
         let Expr::Call(call) = decorator else {
-            return;
+            return false;
         };
-        let is_parametrize = attribute_path(&call.func)
-            .is_some_and(|(name, path)| path.last().unwrap_or(&name) == "parametrize");
-        // With `indirect`, the values are passed to fixtures instead.
-        if !is_parametrize || call.arguments.find_keyword("indirect").is_some() {
-            return;
-        }
-        let names: Vec<String> = match call.arguments.find_argument_value("argnames", 0) {
-            Some(Expr::StringLiteral(names)) => {
-                let names = names.value.to_str().split(',');
-                names.map(|name| name.trim().to_string()).collect()
-            }
-            Some(Expr::Tuple(ExprTuple { elts, .. }) | Expr::List(ExprList { elts, .. })) => {
-                elts.iter().filter_map(string_literal).collect()
-            }
-            _ => return,
-        };
+        self.scope.parametrized.extend(names.iter().cloned());
         let sets = match call.arguments.find_argument_value("argvalues", 1) {
-            Some(Expr::Tuple(ExprTuple { elts, .. }) | Expr::List(ExprList { elts, .. })) => elts,
-            _ => return,
+            Some(Expr::Tuple(ExprTuple { elts, .. }) | Expr::List(ExprList { elts, .. })) => {
+                elts.as_slice()
+            }
+            // Values that are not written out are not known.
+            other => {
+                for name in &names {
+                    self.assign_string(name, vec![Part::Wildcard]);
+                }
+                if let Some(values) = other {
+                    self.visit_expr(values);
+                }
+                return true;
+            }
         };
-        for (index, name) in names.iter().enumerate() {
-            // The value of the parameter in each set: the set itself for a single parameter,
-            // or an element of a tuple, also when written as `pytest.param(...)`.
-            let values: Option<Vec<&Expr>> = sets
-                .iter()
-                .map(|set| match set {
-                    Expr::Call(param) => attribute_path(&param.func)
-                        .filter(|(name, path)| path.last().unwrap_or(name) == "param")
-                        .and_then(|_| param.arguments.args.get(index)),
-                    Expr::Tuple(ExprTuple { elts, .. }) | Expr::List(ExprList { elts, .. })
-                        if names.len() > 1 =>
-                    {
-                        elts.get(index)
-                    }
-                    value if names.len() == 1 => Some(value),
-                    _ => None,
-                })
-                .collect();
-            let Some(values) = values.filter(|values| !values.is_empty()) else {
-                continue;
+        for set in sets {
+            // The values of a set: the set itself for a single parameter, or the elements of
+            // a tuple, also when written as `pytest.param(...)`.
+            let param = match set {
+                Expr::Call(param) => attribute_path(&param.func)
+                    .filter(|(name, path)| path.last().unwrap_or(name) == "param")
+                    .map(|_| &*param.arguments.args),
+                _ => None,
             };
-            if self.parameters.contains(name) && values.iter().all(|value| is_string_expr(value)) {
-                let strings = values
-                    .iter()
-                    .map(|value| self.string_parts(value))
-                    .collect();
-                self.loop_over(name, strings);
+            let values: Option<&[Expr]> = match (param, set) {
+                (Some(values), _) => Some(values),
+                (None, Expr::Tuple(ExprTuple { elts, .. }) | Expr::List(ExprList { elts, .. }))
+                    if names.len() > 1 =>
+                {
+                    Some(elts.as_slice())
+                }
+                (None, value) if names.len() == 1 => Some(std::slice::from_ref(value)),
+                _ => None,
+            };
+            match values.filter(|values| values.len() >= names.len()) {
+                Some(values) => {
+                    for (name, value) in names.iter().zip(values) {
+                        // `lf("client")` is filled in with the fixture of that name.
+                        match pytest::lazy_fixture(value) {
+                            Some(fixture) => {
+                                self.scope.lazy_fixtures.push((name.clone(), fixture));
+                                self.assign_string(name, vec![Part::Wildcard]);
+                            }
+                            None => self.bind(name, value),
+                        }
+                    }
+                }
+                None => {
+                    for name in &names {
+                        self.assign_string(name, vec![Part::Wildcard]);
+                    }
+                    self.visit_expr(set);
+                }
             }
         }
+        true
     }
 
     /// The strings in `value`, when it is a list, tuple or set of strings written out. Some
@@ -1511,9 +1641,9 @@ impl Scanner<'_> {
         })
     }
 
-    /// Record that `name` is assigned the string made of `parts`, returning what it may be.
-    /// A name assigned more than once is any of the strings it is assigned.
-    fn assign_string(&mut self, name: &str, parts: Vec<Part>) -> Vec<Part> {
+    /// Record that `name` is assigned the string made of `parts`. A name assigned more than
+    /// once is any of the strings it is assigned.
+    fn assign_string(&mut self, name: &str, parts: Vec<Part>) {
         let options = |parts: Vec<Part>| match <[Part; 1]>::try_from(parts) {
             Ok([Part::OneOf(options)]) => options,
             Ok([part]) => vec![vec![part]],
@@ -1531,8 +1661,10 @@ impl Scanner<'_> {
             }
             _ => parts,
         };
-        self.strings.insert(name.to_string(), parts.clone());
-        parts
+        if self.is_module() {
+            self.info.constants.insert(name.to_string(), parts.clone());
+        }
+        self.strings.insert(name.to_string(), parts);
     }
 
     /// Record that `name` is each of `strings` in turn, as the variable of a loop over them.
@@ -1622,6 +1754,14 @@ impl Scanner<'_> {
             self.string_lists.insert(name.to_string(), strings);
             return;
         }
+        // `send = {"get": client.get, "post": client.post}`, which `send[method](url)` sends
+        // requests with.
+        if self.looped.contains(name)
+            && let Some(senders) = self.sender_dict(value)
+        {
+            self.senders.insert(name.to_string(), senders);
+            return;
+        }
         match strip_await(value) {
             Expr::Call(call) => {
                 if !self.is_module()
@@ -1637,6 +1777,7 @@ impl Scanner<'_> {
                 self.assign_string(name, parts);
             }
             Expr::Name(other) if self.is_candidate(other.id.as_str()) => {
+                self.note_value(value);
                 // The name may hold a string as well as a client.
                 let parts = self.string_parts(value);
                 self.assign(name, ClientExpr::Name(other.id.to_string()));
@@ -1654,28 +1795,21 @@ impl Scanner<'_> {
                 if let Some(expr) = self.value(value) {
                     self.assign(name, expr);
                 }
-                self.assign_unknown_string(name);
+                self.assign_string(name, vec![Part::Wildcard]);
             }
             value if is_string_expr(value) => {
                 let parts = self.string_parts(value);
-                let parts = self.assign_string(name, parts);
-                if self.is_module() {
-                    self.info.constants.insert(name.to_string(), parts);
-                }
+                self.assign_string(name, parts);
+            }
+            // A name or attribute that may be a string constant.
+            Expr::Name(_) | Expr::Attribute(_) => {
+                let parts = self.string_parts(value);
+                self.visit_expr(value);
+                self.assign_string(name, parts);
             }
             value => {
                 self.visit_expr(value);
-                self.assign_unknown_string(name);
-            }
-        }
-    }
-
-    /// Record that a name holding strings is assigned something that is not known.
-    fn assign_unknown_string(&mut self, name: &str) {
-        if self.strings.contains_key(name) {
-            let parts = self.assign_string(name, vec![Part::Wildcard]);
-            if self.is_module() {
-                self.info.constants.insert(name.to_string(), parts);
+                self.assign_string(name, vec![Part::Wildcard]);
             }
         }
     }
@@ -1773,6 +1907,7 @@ impl<'ast> Visitor<'ast> for Scanner<'_> {
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
+        self.note_value(expr);
         match expr {
             Expr::Call(call) => {
                 if let Some(expr) = self.call(call) {
@@ -1883,6 +2018,7 @@ impl ApiInfo {
             strings: HashMap::new(),
             looped: LoopedNames::of(body),
             string_lists: HashMap::new(),
+            senders: HashMap::new(),
             routers: HashMap::new(),
             is_class_body: false,
             parameters: HashSet::new(),
@@ -1956,6 +2092,9 @@ impl ApiInfo {
                 Stmt::ClassDef(class) => {
                     self.classes
                         .insert(class.name.id.to_string(), collect_class(class));
+                }
+                Stmt::FunctionDef(function) => {
+                    self.function_names.insert(function.name.id.to_string());
                 }
                 Stmt::Import(import) => {
                     self.names.extend(import.names.iter().map(|alias| {
@@ -2094,14 +2233,16 @@ impl ApiInfo {
             strings: HashMap::new(),
             looped: LoopedNames::of(&function.body),
             string_lists: HashMap::new(),
+            senders: HashMap::new(),
             routers: HashMap::new(),
             is_class_body: false,
             depth: 0,
         };
         scanner.register(function);
         for decorator in &function.decorator_list {
-            scanner.parametrize(&decorator.expression);
-            scanner.visit_decorator(decorator);
+            if !scanner.parametrize(&decorator.expression) {
+                scanner.visit_decorator(decorator);
+            }
         }
         scanner.visit_parameters(&function.parameters);
         scanner.visit_body(&function.body);
@@ -2129,6 +2270,7 @@ impl ApiInfo {
             strings: HashMap::new(),
             looped: HashSet::new(),
             string_lists: HashMap::new(),
+            senders: HashMap::new(),
             routers: HashMap::new(),
             is_class_body: true,
             parameters: HashSet::new(),
@@ -2894,7 +3036,11 @@ impl<'g, 'w> Clients<'g, 'w> {
                 let mut annotated: Vec<_> = scope
                     .parameters
                     .iter()
-                    .filter(|(_, annotation)| scope.injected && is_client(annotation))
+                    .filter(|(name, annotation)| {
+                        scope.injected
+                            && !scope.parametrized.contains(name)
+                            && is_client(annotation)
+                    })
                     .map(|(name, _)| (module, index, name.as_str()))
                     .collect();
                 if !annotated.is_empty() {
@@ -3280,18 +3426,27 @@ impl<'g, 'w> Clients<'g, 'w> {
 
         for (parameter, _) in &scope.parameters {
             let mut clients = Vec::new();
-            if scope.injected {
+            // The fixtures filling in the parameter: the one of its name, or for a parameter
+            // given values by `parametrize`, those it is given with `lf("name")`.
+            let fixtures: Vec<&String> = match scope.parametrized.contains(parameter) {
+                true => scope
+                    .lazy_fixtures
+                    .iter()
+                    .filter(|(given, _)| given == parameter)
+                    .map(|(_, fixture)| fixture)
+                    .collect(),
+                false => vec![parameter],
+            };
+            for name in fixtures.into_iter().filter(|_| scope.injected) {
                 let chain = self
                     .chains
                     .entry(module)
                     .or_insert_with(|| pytest::conftest_chain(graph, module));
                 // A fixture requesting its own name gets the fixture it overrides.
                 let from = usize::from(scope.function.as_deref().is_some_and(|function| {
-                    graph.modules[module]
-                        .pytest
-                        .is_fixture_of(parameter, function)
+                    graph.modules[module].pytest.is_fixture_of(name, function)
                 }));
-                for fixture in pytest::fixture_definitions(graph, chain, parameter, from) {
+                for fixture in pytest::fixture_definitions(graph, chain, name, from) {
                     clients.extend(self.provided(&fixture));
                     tuples.extend(
                         self.tuple_providers
@@ -3424,6 +3579,12 @@ impl<'g, 'w> Clients<'g, 'w> {
 
 /// Replace the names and calls in `parts` with the strings they are, or with wildcards.
 fn resolve_parts(graph: &Graph, module: ModuleId, parts: &[Part], depth: usize) -> Vec<Part> {
+    resolve(graph, module, parts, depth, false)
+}
+
+/// Like [`resolve_parts`], keeping the parameters of the function the string is put together
+/// in when `keep` is set, for replacing them with what a caller passes.
+fn resolve(graph: &Graph, module: ModuleId, parts: &[Part], depth: usize, keep: bool) -> Vec<Part> {
     let mut resolved = Vec::new();
     for part in parts {
         match part {
@@ -3431,10 +3592,11 @@ fn resolve_parts(graph: &Graph, module: ModuleId, parts: &[Part], depth: usize) 
             Part::OneOf(options) => resolved.push(Part::OneOf(
                 options
                     .iter()
-                    .map(|parts| resolve_parts(graph, module, parts, depth + 1))
+                    .map(|parts| resolve(graph, module, parts, depth + 1, keep))
                     .collect(),
             )),
             // What callers pass is not followed.
+            Part::Parameter(_) if keep => resolved.push(part.clone()),
             Part::Parameter(_) => resolved.push(Part::Wildcard),
             Part::Name(name) => {
                 let constant = graph
@@ -3488,7 +3650,7 @@ fn resolve_parts(graph: &Graph, module: ModuleId, parts: &[Part], depth: usize) 
                     });
                     match argument {
                         Some((_, parts)) => {
-                            resolved.extend(resolve_parts(graph, module, parts, depth + 1));
+                            resolved.extend(resolve(graph, module, parts, depth + 1, keep));
                         }
                         None => resolved.push(Part::Wildcard),
                     }
@@ -3497,6 +3659,187 @@ fn resolve_parts(graph: &Graph, module: ModuleId, parts: &[Part], depth: usize) 
         }
     }
     resolved
+}
+
+/// Whether a string uses a parameter of the function it is put together in.
+fn has_parameter(parts: &[Part]) -> bool {
+    parts.iter().any(|part| match part {
+        Part::Parameter(_) => true,
+        Part::OneOf(options) => options.iter().any(|parts| has_parameter(parts)),
+        _ => false,
+    })
+}
+
+/// Replace the parameters in `parts` with what `value` gives for each.
+fn substitute(parts: &[Part], value: &dyn Fn(&str) -> Vec<Part>) -> Vec<Part> {
+    let mut substituted = Vec::new();
+    for part in parts {
+        match part {
+            Part::Parameter(parameter) => substituted.extend(value(parameter)),
+            Part::OneOf(options) => substituted.push(Part::OneOf(
+                options
+                    .iter()
+                    .map(|parts| substitute(parts, value))
+                    .collect(),
+            )),
+            part => substituted.push(part.clone()),
+        }
+    }
+    substituted
+}
+
+/// The paths a request for the URL made of `parts` may be for. Requests to other hosts are
+/// not served by the application.
+fn request_paths(parts: &[Part], rooted: bool) -> Vec<RequestPath> {
+    let unknown = |_: &str| vec![Part::Wildcard];
+    alternatives(&substitute(parts, &unknown))
+        .iter()
+        .filter_map(|parts| request_path(parts, rooted))
+        .collect()
+}
+
+/// Whether one of `paths` may be any path, as that of a URL that is not known.
+fn is_any_path(paths: &[RequestPath]) -> bool {
+    paths
+        .iter()
+        .any(|path| !path.rooted && path.segments.is_empty())
+}
+
+/// A request sent by a function to a URL it is passed, for the code calling the function.
+struct PassedRequest {
+    client: Client,
+    /// The method of the client that is called.
+    attribute: String,
+    method: Option<String>,
+    parts: Vec<Part>,
+}
+
+/// Find the requests of functions sent to URLs they are passed as arguments, as that of
+/// `def fetch(client, url): return client.get(url)`, and give each to the code calling the
+/// function, with the URL it passes. Returns those requests per scope, and the requests they
+/// are, as the module, scope and index of each.
+///
+/// This leaves out functions that are used in another way than being called, such as being
+/// passed to other code, as that code may call them with any URL.
+#[allow(clippy::type_complexity)]
+fn passed_requests(
+    graph: &Graph,
+    clients: &mut Clients,
+) -> (
+    HashMap<(ModuleId, usize), Vec<PassedRequest>>,
+    HashSet<(ModuleId, usize, usize)>,
+) {
+    let mut passed: HashMap<(ModuleId, usize), Vec<PassedRequest>> = HashMap::new();
+    let mut moved = HashSet::new();
+    // The functions, and the requests of each that may be for any path because of a
+    // parameter.
+    let mut queue = Vec::new();
+    for module in 0..graph.modules.len() {
+        for (index, scope) in graph.modules[module].api.scopes.iter().enumerate() {
+            if scope.function.is_none() || scope.injected || scope.method_of.is_some() {
+                continue;
+            }
+            for (request_index, request) in scope.requests.iter().enumerate() {
+                let Url::Parts(parts) = &request.url else {
+                    continue;
+                };
+                let parts = resolve(graph, module, parts, 0, true);
+                if !has_parameter(&parts) {
+                    continue;
+                }
+                let Some(client) = clients.client(module, index, &request.receiver) else {
+                    continue;
+                };
+                if is_any_path(&request_paths(&parts, client.rooted)) {
+                    let request = PassedRequest {
+                        client,
+                        attribute: request.attribute.clone(),
+                        method: request.method.clone(),
+                        parts,
+                    };
+                    queue.push((module, index, Some(request_index), request, 0));
+                }
+            }
+        }
+    }
+    if queue.is_empty() {
+        return (passed, moved);
+    }
+
+    // Where each function is called, and the functions used in another way.
+    type Call<'g> = (ModuleId, usize, &'g Option<PassedStrings>);
+    let mut callers: HashMap<(ModuleId, &str), Vec<Call>> = HashMap::new();
+    let mut values: HashSet<(ModuleId, String)> = HashSet::new();
+    for module in 0..graph.modules.len() {
+        let api = &graph.modules[module].api;
+        for (name, path) in &api.values {
+            values.extend(graph.definitions(module, name, path));
+        }
+        for (index, scope) in api.scopes.iter().enumerate() {
+            for (callee, arguments) in &scope.calls {
+                for (target, function) in graph.definitions(module, &callee.0, &callee.1) {
+                    let functions = &graph.modules[target].api.functions;
+                    if let Some((function, _)) = functions.get_key_value(&function) {
+                        let callers = callers.entry((target, function.as_str())).or_default();
+                        callers.push((module, index, arguments));
+                    }
+                }
+            }
+        }
+    }
+    let is_followed = |module: ModuleId, index: usize| {
+        let scope = &graph.modules[module].api.scopes[index];
+        let function = scope.function.as_ref().filter(|_| !scope.injected);
+        function.is_some_and(|function| !values.contains(&(module, function.clone())))
+    };
+
+    while let Some((module, index, request_index, request, depth)) = queue.pop() {
+        if !is_followed(module, index) {
+            // The function may be called with any URL.
+            if request_index.is_none() {
+                passed.entry((module, index)).or_default().push(request);
+            }
+            continue;
+        }
+        moved.extend(request_index.map(|request_index| (module, index, request_index)));
+        let scope = &graph.modules[module].api.scopes[index];
+        let Some(function) = &scope.function else {
+            continue;
+        };
+        let callers = callers.get(&(module, function.as_str()));
+        for &(caller_module, caller_index, arguments) in callers.into_iter().flatten() {
+            // What the caller passes as a parameter, which may be a parameter of its own.
+            let value = |parameter: &str| {
+                let position = scope
+                    .parameters
+                    .iter()
+                    .position(|(name, _)| name == parameter);
+                let argument = arguments.iter().flatten().find(|(slot, _)| match slot {
+                    Slot::Position(index) => Some(*index) == position,
+                    Slot::Keyword(keyword) => keyword == parameter,
+                });
+                match argument {
+                    Some((_, parts)) => resolve(graph, caller_module, parts, 0, true),
+                    None => vec![Part::Wildcard],
+                }
+            };
+            let request = PassedRequest {
+                client: request.client.clone(),
+                attribute: request.attribute.clone(),
+                method: request.method.clone(),
+                parts: substitute(&request.parts, &value),
+            };
+            let is_open = has_parameter(&request.parts)
+                && is_any_path(&request_paths(&request.parts, request.client.rooted));
+            if is_open && depth < 3 {
+                queue.push((caller_module, caller_index, None, request, depth + 1));
+            } else {
+                let passed = passed.entry((caller_module, caller_index)).or_default();
+                passed.push(request);
+            }
+        }
+    }
+    (passed, moved)
 }
 
 /// Add the dependencies between the code sending API requests and the handlers of the routes
@@ -3626,6 +3969,8 @@ pub(super) fn add_api_edges(graph_mut: &mut Graph) {
         }
     }
 
+    let (passed, moved) = passed_requests(graph, &mut clients);
+
     // The applications whose routes may all be requested by some code.
     let mut apps: BTreeSet<RouterId> = BTreeSet::new();
     for module in modules.clone() {
@@ -3655,37 +4000,50 @@ pub(super) fn add_api_edges(graph_mut: &mut Graph) {
             let mut unbounded: Vec<Client> = Vec::new();
             let mut requests = false;
 
-            for request in &scope.requests {
+            // The requests of the scope: the client, the method of it that is called, the
+            // HTTP method and the URL of each.
+            let mut sent: Vec<(Client, &str, Option<&str>, Vec<Part>)> = Vec::new();
+            for (request_index, request) in scope.requests.iter().enumerate() {
                 let Some(client) = clients.client(module, index, &request.receiver) else {
                     continue;
                 };
-                // A client class of the workspace may send the request in its own way.
-                for method in clients.methods_named(&request.attribute) {
-                    edges.push((from.clone(), method));
-                }
                 let method = request.method.as_deref();
-                let paths: Vec<_> = match &request.url {
+                match &request.url {
                     Url::RouteName(name) => {
                         requests = true;
+                        for method in clients.methods_named(&request.attribute) {
+                            edges.push((from.clone(), method));
+                        }
                         for served in served.iter().filter(|served| served.route.name == *name) {
                             edges.push((
                                 from.clone(),
                                 NodeKey::Symbol(served.handler.0, served.handler.1.clone()),
                             ));
                         }
-                        continue;
                     }
-                    // Requests to other hosts are not served by the application.
-                    Url::Parts(parts) => alternatives(&resolve_parts(graph, module, parts, 0))
-                        .iter()
-                        .filter_map(|parts| request_path(parts, client.rooted))
-                        .collect(),
-                };
+                    // A request to a URL the function is passed is sent by its callers.
+                    Url::Parts(_) if moved.contains(&(module, index, request_index)) => {
+                        requests = true;
+                    }
+                    Url::Parts(parts) => {
+                        let parts = resolve_parts(graph, module, parts, 0);
+                        sent.push((client, &request.attribute, method, parts));
+                    }
+                }
+            }
+            for request in passed.get(&(module, index)).into_iter().flatten() {
+                let method = request.method.as_deref();
+                let parts = request.parts.clone();
+                sent.push((request.client.clone(), &request.attribute, method, parts));
+            }
+            for (client, attribute, method, parts) in sent {
+                // A client class of the workspace may send the request in its own way.
+                for method in clients.methods_named(attribute) {
+                    edges.push((from.clone(), method));
+                }
+                let paths = request_paths(&parts, client.rooted);
                 requests |= !paths.is_empty();
-                if paths
-                    .iter()
-                    .any(|path| !path.rooted && path.segments.is_empty())
-                {
+                if is_any_path(&paths) {
                     unbounded.push(client);
                     continue;
                 }

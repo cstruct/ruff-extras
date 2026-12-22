@@ -476,23 +476,80 @@ fn usefixtures(expr: &Expr) -> Vec<String> {
     calls.strings
 }
 
-/// The fixtures requested by a test or fixture function: its parameters, `usefixtures` marks
-/// and `request.getfixturevalue("name")` calls.
+/// The parameters a decorator gives values, when it is one like
+/// `@pytest.mark.parametrize("method, path", [...])`. With `indirect`, the values are passed
+/// to the fixtures of those names instead.
+pub(super) fn parametrized(decorator: &Expr) -> Option<Vec<String>> {
+    let Expr::Call(call) = decorator else {
+        return None;
+    };
+    let is_parametrize = super::imports::attribute_path(&call.func)
+        .is_some_and(|(name, path)| path.last().unwrap_or(&name) == "parametrize");
+    if !is_parametrize || call.arguments.find_keyword("indirect").is_some() {
+        return None;
+    }
+    match call.arguments.find_argument_value("argnames", 0)? {
+        Expr::StringLiteral(names) => {
+            let names = names.value.to_str().split(',');
+            Some(names.map(|name| name.trim().to_string()).collect())
+        }
+        Expr::Tuple(ruff_python_ast::ExprTuple { elts, .. })
+        | Expr::List(ruff_python_ast::ExprList { elts, .. }) => elts
+            .iter()
+            .map(|name| match name {
+                Expr::StringLiteral(name) => Some(name.value.to_str().to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// The fixture `value` stands for, when it is one written as `lf("name")` or
+/// `lazy_fixture("name")`, which pytest plugins fill in with the fixture of that name.
+pub(super) fn lazy_fixture(value: &Expr) -> Option<String> {
+    let Expr::Call(call) = value else {
+        return None;
+    };
+    matches!(callee_name(&call.func), Some("lf" | "lazy_fixture"))
+        .then(|| call.arguments.args.first().and_then(string_literal))
+        .flatten()
+}
+
+/// The fixtures requested by a test or fixture function: its parameters, `usefixtures` marks,
+/// `request.getfixturevalue("name")` calls, and the fixtures `parametrize` gives it with
+/// `lf("name")`.
 fn requested_fixtures(function: &StmtFunctionDef) -> Vec<String> {
     let parameters = &function.parameters;
+    // Parameters given values by `parametrize` are not filled in with fixtures.
+    let parametrized: Vec<String> = function
+        .decorator_list
+        .iter()
+        .filter_map(|decorator| parametrized(&decorator.expression))
+        .flatten()
+        .collect();
     let mut requested: Vec<String> = parameters
         .posonlyargs
         .iter()
         .chain(&parameters.args)
         .chain(&parameters.kwonlyargs)
-        // Parameters with defaults are not filled in with fixtures.
+        // Nor are parameters with defaults.
         .filter(|parameter| parameter.default.is_none())
         .map(|parameter| parameter.parameter.name.as_str())
         .filter(|name| !matches!(*name, "self" | "cls"))
+        .filter(|name| !parametrized.iter().any(|parametrized| parametrized == name))
         .map(str::to_string)
         .collect();
     for decorator in &function.decorator_list {
         requested.extend(usefixtures(&decorator.expression));
+        for callee in ["lf", "lazy_fixture"] {
+            let mut lazy = CallStrings {
+                callee,
+                strings: Vec::new(),
+            };
+            lazy.visit_expr(&decorator.expression);
+            requested.extend(lazy.strings);
+        }
     }
     let mut calls = CallStrings {
         callee: "getfixturevalue",

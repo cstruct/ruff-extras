@@ -30,21 +30,25 @@ fn affected(path: &str, line: u32) -> AffectedTests {
     workspace.affected_tests(&changed(path, line))
 }
 
-/// The tests of `test_service.py` affected by adding or modifying `line` of `path`.
-fn tests(path: &str, line: u32) -> Vec<String> {
+/// The tests of a file in `packages/store/tests` affected by adding or modifying `line` of
+/// `path`, or the name of the file when all of them are.
+fn tests_of(file: &str, path: &str, line: u32) -> Vec<String> {
     let root = root();
+    let file = format!("packages/store/tests/{file}");
     affected(path, line)
         .selectors
         .iter()
         .map(|selector| selector.node_id(&root))
-        .map(|id| match id.split_once("::") {
-            Some((file, test)) => {
-                assert_eq!(file, "packages/store/tests/test_service.py");
-                test.to_string()
-            }
-            None => id,
+        .filter_map(|id| match id.split_once("::") {
+            Some((selected, test)) => (selected == file).then(|| test.to_string()),
+            None => (id == file).then_some(id),
         })
         .collect()
+}
+
+/// The tests of `test_service.py` affected by adding or modifying `line` of `path`.
+fn tests(path: &str, line: u32) -> Vec<String> {
+    tests_of("test_service.py", path, line)
 }
 
 /// The packages affected by adding or modifying `line` of `path`.
@@ -153,4 +157,31 @@ fn a_changed_method_affects_the_packages_calling_it() {
     assert_eq!(packages(SERVICE, 34), ["audit", "store"]);
     // Both create or use a `Service`.
     assert_eq!(packages(SERVICE, 31), ["audit", "report", "store"]);
+}
+
+const CLI: &str = "packages/store/src/store/cli.py";
+
+#[test]
+fn a_module_imported_in_a_function_is_used_by_its_attributes() {
+    // `test_version` imports `cli` as `tool` and calls `tool.version()`, and `test_whole`
+    // passes the module to `vars`.
+    assert_eq!(
+        tests_of("test_cli.py", CLI, 7),
+        ["packages/store/tests/test_cli.py"]
+    );
+    // The body of `unused`.
+    assert_eq!(tests_of("test_cli.py", CLI, 11), ["test_whole"]);
+}
+
+#[test]
+fn code_run_as_a_script_is_not_run_by_importing_the_module() {
+    // `if __name__ == "__main__":` calls `service.read`. Only `test_whole`, which uses
+    // everything in the module, depends on it.
+    let result = affected(CLI, 15);
+    assert_eq!(
+        result.changed_symbols,
+        ["store.cli:__main__", "store.cli:result"]
+    );
+    assert_eq!(tests_of("test_cli.py", CLI, 15), ["test_whole"]);
+    assert_eq!(tests_of("test_cli.py", SERVICE, 9), ["test_whole"]);
 }

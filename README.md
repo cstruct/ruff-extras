@@ -243,14 +243,17 @@ ruff-extras affected --trace imports --base origin/main
 Each changed line is mapped to the top-level statement containing it, which marks the names that
 statement binds (`def`, `class`, assignments, imports) as changed, e.g. `core.math:multiply`.
 Changes to other module-level code mark the module body as changed, which affects everything
-importing that module. Starting from every module of a package, the trace follows:
+importing that module. The code under `if __name__ == "__main__":` is not run by importing
+the module, and only affects code using everything in the module. Starting from every module of a package, the trace follows:
 
 - `from module import name` to that symbol, including re-exports through `__init__.py`
 - `import module` to the names of the module that are used, as in `module.name`, or to
   everything in the module when it is used in another way, like being passed to a function
 - `from module import *` to everything in the module
 - references from a top-level definition to other top-level names in the same module
-- imports inside functions and classes, which belong to the definition containing them
+- imports inside functions and classes, which belong to the definition containing them. A
+  module imported there with `from package import module` is followed to the names of it
+  that are used, like one imported at the top level.
 - the module bodies of parent packages, which run on import
 
 Modules are found under each member's `src/` directory, or the member directory itself, and
@@ -402,7 +405,9 @@ selects the whole class, as does a change reaching its base classes, whose tests
 Besides what it references, a test depends on:
 
 - the fixtures it requests through parameters, `usefixtures` marks (on the test, its classes or
-  in `pytestmark`) and `request.getfixturevalue("name")`. Fixtures are looked up like pytest
+  in `pytestmark`), `request.getfixturevalue("name")`, and `lf("name")` or
+  `lazy_fixture("name")` in `parametrize`. Parameters `parametrize` gives values are not
+  fixtures. Fixtures are looked up like pytest
   does: in the test's module, then in the `conftest.py` of its directory and of each parent
   directory, including fixtures imported there, fixtures named with `name=`, and fixtures
   overriding one of the same name. A fixture that is not found there is registered in a way
@@ -456,13 +461,19 @@ def test_read_item(client):
   of the routes its method and URL match. URLs can be string literals, f-strings,
   concatenations, `str.format` calls and `url_path_for("name")`, and may use string constants,
   local variables, and functions returning such a string, like `item_url(item_id)`. A name
-  assigned more than one string is any of them. The variable of a loop over strings, also in
+  assigned more than one string is any of them, and so is `"/a" if condition else "/b"`. The variable of a loop over strings, also in
   a comprehension, is each of them in turn, when the strings are written out in the loop, or
   in a list that a name is assigned once and that is only looped over and read:
-  `paths = ["/a", BASE]`, `for path in paths:` and `paths[0]`. So is a parameter given strings by
-  `@pytest.mark.parametrize`, when they are written out in the decorator. A request can also
-  be sent with `getattr(client, method)(url)`, when `method` is such a parameter or variable
-  and each of its values is one of the methods above. Values that are not known match any
+  `paths = ["/a", BASE]`, `for path in paths:` and `paths[0]`. So is a parameter given values
+  by `@pytest.mark.parametrize`, when they are written out in the decorator. Such a
+  parameter is not filled in with the fixture of its name, but with the fixture a value
+  names as `lf("name")` or `lazy_fixture("name")`. A request can also be sent with
+  `getattr(client, method)(url)`, when `method` is such a parameter or variable and each of
+  its values is one of the methods above, and with `send[method](url)`, when `send` is a
+  dictionary like `{"get": client.get, "post": client.post}` that is only read. A request to
+  a URL a function is passed, as in `def fetch(client, url): return client.get(url)`, is
+  sent by the code calling the function, with the URL it passes, unless the function is also
+  used in another way than being called. Values that are not known match any
   path segment. Absolute URLs to other hosts than the test
   server are skipped.
 

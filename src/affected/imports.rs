@@ -89,6 +89,9 @@ enum Dependency {
     Module(String),
     /// `from module import name` inside a function or class.
     Symbol(String, String),
+    /// `from package import module` inside a function or class, where the module is only
+    /// used through its attributes, as in `module.a.b`: the attributes.
+    SubmoduleAttribute(String, String, Vec<String>),
     /// `from module import *`
     Star(String),
     /// An attribute accessed on something that is not a name, such as `method` in
@@ -393,6 +396,9 @@ struct NameCollector<'a> {
     /// Names referenced through attributes, with the attributes.
     attributes: BTreeSet<DottedName>,
     imports: Vec<Dependency>,
+    /// The names bound by `from module import name` inside the code, with the module and
+    /// the name imported.
+    imported: Vec<(String, String, String)>,
     /// Attributes accessed on something that is not a name, or named by a string.
     accessed: BTreeSet<String>,
     /// Accesses of attributes whose names are not known: the value accessed, when it is a
@@ -492,11 +498,13 @@ impl<'ast> Visitor<'ast> for NameCollector<'_> {
                 };
                 for alias in &import.names {
                     let name = alias.name.id.to_string();
-                    self.imports.push(if name == "*" {
-                        Dependency::Star(module.clone())
-                    } else {
-                        Dependency::Symbol(module.clone(), name)
-                    });
+                    if name == "*" {
+                        self.imports.push(Dependency::Star(module.clone()));
+                        continue;
+                    }
+                    let bound = alias.asname.as_ref().unwrap_or(&alias.name);
+                    self.imported
+                        .push((bound.id.to_string(), module.clone(), name));
                 }
             }
             Stmt::FunctionDef(function) => {
@@ -762,7 +770,28 @@ impl NameCollector<'_> {
         self.annotations.contains_key(name) || self.assigned.contains_key(name)
     }
 
-    fn into_dependencies(self) -> Vec<Dependency> {
+    fn into_dependencies(mut self) -> Vec<Dependency> {
+        // A name imported inside the code that is only used through its attributes, like
+        // `api` in `api.list_items()`, may be a module of which only those are used.
+        for (bound, module, name) in std::mem::take(&mut self.imported) {
+            let paths: Vec<_> = self
+                .attributes
+                .iter()
+                .filter(|(root, _)| *root == bound)
+                .map(|(_, path)| path.clone())
+                .collect();
+            if self.names.contains(&bound) || paths.is_empty() {
+                self.imports.push(Dependency::Symbol(module, name));
+                continue;
+            }
+            for path in paths {
+                self.imports.push(Dependency::SubmoduleAttribute(
+                    module.clone(),
+                    name.clone(),
+                    path,
+                ));
+            }
+        }
         let dynamic: Vec<_> = self
             .dynamic
             .iter()
@@ -823,6 +852,19 @@ fn resolve_from_module(
         base.push(module);
     }
     (!base.is_empty()).then(|| base.join("."))
+}
+
+/// Whether `test` is `__name__ == "__main__"`.
+fn is_main_guard(test: &Expr) -> bool {
+    let Expr::Compare(compare) = test else {
+        return false;
+    };
+    let ([ruff_python_ast::CmpOp::Eq], [left, right]) = (&*compare.ops, &*compare.operands) else {
+        return false;
+    };
+    let is_name = |expr: &Expr| matches!(expr, Expr::Name(name) if name.id.as_str() == "__name__");
+    let is_main = |expr: &Expr| matches!(expr, Expr::StringLiteral(string) if string.value.to_str() == "__main__");
+    (is_name(left) && is_main(right)) || (is_main(left) && is_name(right))
 }
 
 /// The top-level names an assignment target binds or mutates, e.g. `x` in `x.y[0] = 1`.
@@ -897,6 +939,7 @@ impl<'a> UnitExtractor<'a> {
             names: BTreeSet::new(),
             attributes: BTreeSet::new(),
             imports: Vec::new(),
+            imported: Vec::new(),
             accessed: BTreeSet::new(),
             dynamic: Vec::new(),
             fields: HashSet::new(),
@@ -1216,6 +1259,29 @@ impl<'a> UnitExtractor<'a> {
             // For compound statements, the header becomes a unit spanning the whole statement and
             // the nested statements become units of their own. A changed line maps to the
             // smallest unit containing it.
+            // The code under `if __name__ == "__main__":` runs when the module is run as a
+            // script, and not when it is imported. It is a symbol of its own, which nothing
+            // imports, together with the names it assigns.
+            Stmt::If(if_stmt) if is_main_guard(&if_stmt.test) => {
+                let dependencies = self.stmt_dependencies(stmt);
+                let mut names = vec!["__main__".to_string()];
+                for stmt in &if_stmt.body {
+                    match stmt {
+                        Stmt::Assign(assign) => {
+                            for target in &assign.targets {
+                                target_names(target, &mut names);
+                            }
+                        }
+                        Stmt::AnnAssign(assign) => target_names(&assign.target, &mut names),
+                        _ => {}
+                    }
+                }
+                let bindings = names
+                    .into_iter()
+                    .map(|name| (name, dependencies.clone()))
+                    .collect();
+                self.push(stmt.range(), bindings, Vec::new());
+            }
             Stmt::If(if_stmt) => {
                 let tests = std::iter::once(&*if_stmt.test).chain(
                     if_stmt
@@ -1972,6 +2038,21 @@ impl<'a> Graph<'a> {
                     for target in self.candidates(name, member) {
                         let to = self.node(NodeKey::Whole(target));
                         self.edge(from, to);
+                    }
+                }
+                // The attribute of the submodule, or the name when it is not a module.
+                Dependency::SubmoduleAttribute(module_name, name, path) => {
+                    let submodules = self.candidates(&format!("{module_name}.{name}"), member);
+                    for target in self.candidates(module_name, member) {
+                        let to = self.node(NodeKey::Body(target));
+                        self.edge(from, to);
+                        if submodules.is_empty() {
+                            let to = self.symbol(target, name);
+                            self.edge(from, to);
+                        }
+                    }
+                    for submodule in submodules {
+                        self.add_module_access(from, submodule, path);
                     }
                 }
                 Dependency::ImportFrom(module_name, name)

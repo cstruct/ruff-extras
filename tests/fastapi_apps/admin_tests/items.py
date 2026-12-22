@@ -9,5 +9,5 @@ async def test_read_item(client):
 
 @pytest.mark.parametrize("method", ["get", "head"])
 async def test_methods(client, method):
-    send = {"get": client.get, "head": client.head}
-    assert (await send[method]("/health")).status_code in (200, 405)
+    send = client.get if method == "get" else client.head
+    assert (await send("/health")).status_code in (200, 405)
