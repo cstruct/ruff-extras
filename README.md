@@ -458,8 +458,11 @@ def test_read_item(client):
   local variables, and functions returning such a string, like `item_url(item_id)`. The
   variable of a loop over strings is each of them in turn, when the strings are written out
   in the loop, or in a list that a name is assigned once and that is only looped over:
-  `paths = ["/a", "/b"]` and `for path in paths:`. Values that are not known match any path
-  segment. Absolute URLs to other hosts than the test
+  `paths = ["/a", "/b"]` and `for path in paths:`. So is a parameter given strings by
+  `@pytest.mark.parametrize`, when they are written out in the decorator. A request can also
+  be sent with `getattr(client, method)(url)`, when `method` is such a parameter or variable
+  and each of its values is one of the methods above. Values that are not known match any
+  path segment. Absolute URLs to other hosts than the test
   server are skipped.
 
 A client is tied to the application it is created with, when that is an application at the top

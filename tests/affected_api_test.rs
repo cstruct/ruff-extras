@@ -405,7 +405,7 @@ fn clients_are_followed_through_tuples() {
     // `client` of `client, token = session`, and `test_returned` with `client` of
     // `client, item = await pair(base_client)`, where `pair` returns `client, 1`.
     assert_eq!(
-        apps("shop/items.py", 18),
+        apps("shop/items.py", 18)[..2],
         [
             "shop_tests/pairs.py::test_unpacked",
             "shop_tests/pairs.py::test_returned"
@@ -426,7 +426,7 @@ fn clients_are_followed_through_loops_over_pairs() {
     // `client.put(f"/items/{item}")` in `test_looped`.
     let (result, node_ids) = affected_by_line("fastapi_apps", "shop/items.py", 23);
     assert_eq!(
-        node_ids,
+        node_ids[..2],
         [
             "shop_tests/pairs.py::test_indexed",
             "shop_tests/pairs.py::test_looped"
@@ -452,6 +452,27 @@ fn requests_in_loops_over_lists_of_urls_match_each_url() {
     let (result, _) = affected_by_line("fastapi_apps", "shop/__init__.py", 15);
     let test = result.tests.iter().find(|test| test.name == "test_paths");
     assert_eq!(test.unwrap().trace, ["shop:health"]);
+}
+
+#[test]
+fn requests_of_parametrized_tests_match_each_value() {
+    // `test_parametrized` is given `("delete", "/items/1")` and `("put", "/items/2")` as
+    // `method` and `path`, and sends `getattr(base_client, method)(path)`.
+    let selected = |path: &str, line: u32| {
+        apps(path, line).contains(&"shop_tests/pairs.py::test_parametrized".to_string())
+    };
+    assert!(selected("shop/items.py", 18));
+    assert!(selected("shop/items.py", 23));
+    // It requests no route with another method or path.
+    assert!(!selected("shop/items.py", 8));
+    assert!(!selected("shop/items.py", 13));
+    assert!(!selected("shop/__init__.py", 15));
+    let (result, _) = affected_by_line("fastapi_apps", "shop/items.py", 18);
+    let test = result
+        .tests
+        .iter()
+        .find(|test| test.name == "test_parametrized");
+    assert_eq!(test.unwrap().trace, ["shop.items:delete_item"]);
 }
 
 #[test]

@@ -11,7 +11,7 @@ def test_health():
     assert client.get("/health").json() == {"status": "ok"}
 
 
-@pytest.mark.parametrize("path", ["/health", "/items"])
+@pytest.mark.parametrize("path", "/health /items".split())
 def test_any_path(path):
     assert client.get(path).status_code == 200
 

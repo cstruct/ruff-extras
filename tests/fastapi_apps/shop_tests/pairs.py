@@ -36,3 +36,11 @@ async def test_paths(base_client):
         assert (await base_client.get(path)).status_code == 200
     for path in paths:
         assert (await base_client.head(path)).status_code == 405
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("delete", "/items/1"), pytest.param("put", "/items/2", id="put")],
+)
+async def test_parametrized(base_client, method, path):
+    assert (await getattr(base_client, method)(path)).status_code == 200

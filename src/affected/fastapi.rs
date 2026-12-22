@@ -1124,6 +1124,12 @@ impl Scanner<'_> {
             self.info.routes.push(route);
         }
 
+        if let Some(requests) = self.requests_by_name(call) {
+            self.scope.requests.extend(requests);
+            self.visit_arguments(&call.arguments);
+            return None;
+        }
+
         // A function or class, or a method of a name: `function(...)`, `module.function(...)`
         // or `client.method(...)`.
         if let Some(callee) = attribute_path(&call.func) {
@@ -1354,6 +1360,88 @@ impl Scanner<'_> {
                         self.assign(name, ClientExpr::Item(Box::new(expr.clone()), index));
                     }
                 }
+            }
+        }
+    }
+
+    /// The requests sent by `getattr(client, method)(url)`, when `method` is one of a number
+    /// of names that are known, such as the values a test is parametrized with, and each of
+    /// them is a method sending a request.
+    fn requests_by_name(&self, call: &ExprCall) -> Option<Vec<Request>> {
+        let Expr::Call(getter) = &*call.func else {
+            return None;
+        };
+        let is_getattr = attribute_path(&getter.func)
+            .is_some_and(|(name, path)| name == "getattr" && path.is_empty());
+        let [Expr::Name(client), method] = &*getter.arguments.args else {
+            return None;
+        };
+        if !is_getattr || !getter.arguments.keywords.is_empty() {
+            return None;
+        }
+        let receiver = ClientExpr::Name(client.id.to_string());
+        alternatives(&self.string_parts(method))
+            .iter()
+            .map(|method| match method.as_slice() {
+                [Part::Literal(method)] => self.request(receiver.clone(), method, call),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Record the strings the parameters of a test are given by a decorator like
+    /// `@pytest.mark.parametrize(("method", "path"), [("get", "/a"), ("post", "/b")])`.
+    fn parametrize(&mut self, decorator: &Expr) {
+        let Expr::Call(call) = decorator else {
+            return;
+        };
+        let is_parametrize = attribute_path(&call.func)
+            .is_some_and(|(name, path)| path.last().unwrap_or(&name) == "parametrize");
+        // With `indirect`, the values are passed to fixtures instead.
+        if !is_parametrize || call.arguments.find_keyword("indirect").is_some() {
+            return;
+        }
+        let names: Vec<String> = match call.arguments.find_argument_value("argnames", 0) {
+            Some(Expr::StringLiteral(names)) => {
+                let names = names.value.to_str().split(',');
+                names.map(|name| name.trim().to_string()).collect()
+            }
+            Some(Expr::Tuple(ExprTuple { elts, .. }) | Expr::List(ExprList { elts, .. })) => {
+                elts.iter().filter_map(string_literal).collect()
+            }
+            _ => return,
+        };
+        let sets = match call.arguments.find_argument_value("argvalues", 1) {
+            Some(Expr::Tuple(ExprTuple { elts, .. }) | Expr::List(ExprList { elts, .. })) => elts,
+            _ => return,
+        };
+        for (index, name) in names.iter().enumerate() {
+            // The value of the parameter in each set: the set itself for a single parameter,
+            // or an element of a tuple, also when written as `pytest.param(...)`.
+            let values: Option<Vec<&Expr>> = sets
+                .iter()
+                .map(|set| match set {
+                    Expr::Call(param) => attribute_path(&param.func)
+                        .filter(|(name, path)| path.last().unwrap_or(name) == "param")
+                        .and_then(|_| param.arguments.args.get(index)),
+                    Expr::Tuple(ExprTuple { elts, .. }) | Expr::List(ExprList { elts, .. })
+                        if names.len() > 1 =>
+                    {
+                        elts.get(index)
+                    }
+                    value if names.len() == 1 => Some(value),
+                    _ => None,
+                })
+                .collect();
+            let Some(values) = values.filter(|values| !values.is_empty()) else {
+                continue;
+            };
+            if self.parameters.contains(name) && values.iter().all(|value| is_string_expr(value)) {
+                let strings = values
+                    .iter()
+                    .map(|value| self.string_parts(value))
+                    .collect();
+                self.loop_over(name, strings);
             }
         }
     }
@@ -1896,6 +1984,7 @@ impl ApiInfo {
         };
         scanner.register(function);
         for decorator in &function.decorator_list {
+            scanner.parametrize(&decorator.expression);
             scanner.visit_decorator(decorator);
         }
         scanner.visit_parameters(&function.parameters);
