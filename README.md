@@ -27,8 +27,8 @@ Each release includes `SHA256SUMS` to verify the downloaded archives.
 To build from source, use nightly Rust:
 
 ```bash
-rustup toolchain install nightly-2026-04-11 --profile minimal
-cargo +nightly-2026-04-11 install --locked --git https://github.com/DigitalDiabetesAnalytics/ruff-extras.git
+rustup toolchain install nightly-2026-12-22 --profile minimal
+cargo +nightly-2026-12-22 install --locked --git https://github.com/DigitalDiabetesAnalytics/ruff-extras.git
 ```
 
 ## Usage

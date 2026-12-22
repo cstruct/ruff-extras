@@ -446,22 +446,25 @@ fn check(check: CheckCommand, cwd: SystemPathBuf) -> Result<ExitCode> {
     });
 
     let terminal_settings = db.project().settings(&db).terminal();
+    let output_format = terminal_settings.output_format;
     let display_config = DisplayDiagnosticConfig::new("ruff-extras")
-        .format(terminal_settings.output_format.into())
         .color(colored::control::SHOULD_COLORIZE.should_colorize());
 
     let diagnostics_count = diagnostics.len();
     let mut stdout = printer.stream_for_details().lock();
-    for diagnostic in diagnostics {
-        if stdout.is_enabled() {
-            write!(stdout, "{}", diagnostic.display(&db, &display_config))?;
-        }
+    // Formats for other programs to read are written even when there is nothing to report.
+    let is_written = !diagnostics.is_empty() || !output_format.is_human_readable();
+    if is_written && stdout.is_enabled() {
+        let displayed = output_format.display(&db, &display_config, &diagnostics);
+        write!(stdout, "{displayed}")?;
     }
-    if matches!(analysis_gaps, Some(AnalysisGapOutput::Full)) && stdout.is_enabled() {
-        for gap in &gaps {
-            let diagnostic = Diagnostic::from(gap);
-            write!(stdout, "{}", diagnostic.display(&db, &display_config))?;
-        }
+    if matches!(analysis_gaps, Some(AnalysisGapOutput::Full))
+        && !gaps.is_empty()
+        && stdout.is_enabled()
+    {
+        let gaps: Vec<_> = gaps.iter().map(Diagnostic::from).collect();
+        let displayed = output_format.display(&db, &display_config, &gaps);
+        write!(stdout, "{displayed}")?;
     }
     drop(stdout);
 

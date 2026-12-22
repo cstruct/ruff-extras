@@ -507,7 +507,11 @@ fn cli_selects_tests_affected_by_a_range() {
     );
     let selected = repository.affected_tests(&["HEAD~1..HEAD"]);
     assert!(selected.len() > tax.len());
-    assert!(selected.contains(&"packages/shop/tests/test_cart.py".to_string()));
+    assert!(
+        selected
+            .iter()
+            .any(|id| id == "packages/shop/tests/test_cart.py")
+    );
 }
 
 #[test]

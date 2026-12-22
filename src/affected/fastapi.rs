@@ -2855,8 +2855,8 @@ impl<'g, 'w> Routes<'g, 'w> {
             known: HashMap::new(),
         };
         let mut routers = HashMap::new();
-        for module in 0..graph.modules.len() {
-            for (name, candidate) in &graph.modules[module].api.routers {
+        for (module, definitions) in graph.modules.iter().enumerate() {
+            for (name, candidate) in &definitions.api.routers {
                 let is_app = candidate
                     .is_app
                     .or_else(|| classes.kind(module, &candidate.class));
@@ -2884,8 +2884,8 @@ impl<'g, 'w> Routes<'g, 'w> {
             mounts: HashMap::new(),
             chains: HashMap::new(),
         };
-        for module in 0..graph.modules.len() {
-            for (index, include) in graph.modules[module].api.includes.iter().enumerate() {
+        for (module, definitions) in graph.modules.iter().enumerate() {
+            for (index, include) in definitions.api.includes.iter().enumerate() {
                 for child in routes.routers(module, &include.child) {
                     routes
                         .includes

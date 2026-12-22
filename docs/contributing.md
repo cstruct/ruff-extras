@@ -13,7 +13,7 @@ GitHub Actions runs tests on Linux and macOS for pull requests and pushes to `ma
 The Linux job also checks formatting and runs Clippy with warnings treated as errors.
 Windows CI and release binaries are currently disabled because several integration tests fail
 on that platform.
-CI and release builds use `nightly-2026-04-11`, since the project requires nightly Rust.
+CI and release builds use `nightly-2026-12-22`, since the project requires nightly Rust.
 Keep the toolchain versions in both workflows in sync when updating them.
 
 ## Releasing

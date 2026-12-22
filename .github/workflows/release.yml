@@ -15,7 +15,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
   # Keep in sync with ci.yml.
-  RUSTUP_TOOLCHAIN: nightly-2026-04-11
+  RUSTUP_TOOLCHAIN: nightly-2026-12-22
 
 jobs:
   validate:

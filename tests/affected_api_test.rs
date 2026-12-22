@@ -434,7 +434,11 @@ fn clients_are_followed_through_loops_over_pairs() {
     );
     assert_eq!(result.tests[1].trace, ["shop.items:put_item"]);
     // The test requests no other route of the application.
-    assert!(!apps("shop/items.py", 18).contains(&"shop_tests/pairs.py::test_looped".to_string()));
+    assert!(
+        !apps("shop/items.py", 18)
+            .iter()
+            .any(|id| id == "shop_tests/pairs.py::test_looped")
+    );
 }
 
 #[test]
@@ -442,7 +446,9 @@ fn requests_in_loops_over_lists_of_urls_match_each_url() {
     // `paths = ["/health", "/items/1"]` and `for path in paths: base_client.get(path)` in
     // `test_paths`, which requests the two routes and no other.
     let selected = |path: &str, line: u32| {
-        apps(path, line).contains(&"shop_tests/pairs.py::test_paths".to_string())
+        apps(path, line)
+            .iter()
+            .any(|id| id == "shop_tests/pairs.py::test_paths")
     };
     assert!(selected("shop/__init__.py", 15));
     assert!(selected("shop/items.py", 8));
@@ -459,7 +465,9 @@ fn requests_of_parametrized_tests_match_each_value() {
     // `test_parametrized` is given `("delete", "/items/1")` and `("put", "/items/2")` as
     // `method` and `path`, and sends `getattr(base_client, method)(path)`.
     let selected = |path: &str, line: u32| {
-        apps(path, line).contains(&"shop_tests/pairs.py::test_parametrized".to_string())
+        apps(path, line)
+            .iter()
+            .any(|id| id == "shop_tests/pairs.py::test_parametrized")
     };
     assert!(selected("shop/items.py", 18));
     assert!(selected("shop/items.py", 23));
@@ -584,7 +592,11 @@ fn parametrized_arguments_are_not_fixtures() {
     // `test_not_a_fixture` is given `client` by `parametrize`, so it does not use the
     // fixture of that name, which requests `POST /login`.
     let selected = apps("shop/__init__.py", 10);
-    assert!(selected.contains(&"shop_tests/items.py::test_read_item".to_string()));
+    assert!(
+        selected
+            .iter()
+            .any(|id| id == "shop_tests/items.py::test_read_item")
+    );
     assert!(
         selected.iter().all(|test| !test.contains("urls.py")),
         "{selected:?}"
