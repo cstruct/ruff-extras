@@ -268,13 +268,29 @@ fn projects_without_a_workspace_are_a_single_package() {
     assert_eq!(names, ["test_greet"]);
 }
 
+/// A command that runs git, or a program running git, apart from the git around the tests.
+///
+/// Git passes the repository and index it is working on to its hooks in variables like
+/// `GIT_INDEX_FILE`. Tests run from a hook, as by committing with a hook running them, would
+/// otherwise have the git of their own repositories use those.
+fn isolated(program: &str) -> Command {
+    let mut command = Command::new(program);
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    command
+}
+
 fn run(directory: &Path, arguments: &[&str], stdin: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ruff-extras"))
+    let mut child = isolated(env!("CARGO_BIN_EXE_ruff-extras"))
         .arg("affected-tests")
         .args(arguments)
         .current_dir(directory)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -364,7 +380,7 @@ impl Repository {
     }
 
     fn git(&self, arguments: &[&str]) {
-        let output = Command::new("git")
+        let output = isolated("git")
             .args([
                 "-c",
                 "user.name=Test",
@@ -375,8 +391,6 @@ impl Repository {
             ])
             .args(arguments)
             .current_dir(&self.path)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
         assert!(
