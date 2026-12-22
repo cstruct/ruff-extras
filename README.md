@@ -61,7 +61,7 @@ tests=$(ruff-extras affected-tests --base origin/main)
 
 ## Contributing
 
-See [Contributing](docs/contributing.md) for the git hooks, CI and how to release.
+See [Contributing](docs/contributing.md) for the tools, the git hooks, CI and how to release.
 
 ## LLM disclosure
 

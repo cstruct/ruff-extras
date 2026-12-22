@@ -1,0 +1,34 @@
+[settings]
+# Rust is pinned in rust-toolchain.toml, which rustup and CI read too.
+idiomatic_version_file_enable_tools = ["rust"]
+
+[tools]
+# Runs the git hooks in hk.pkl.
+hk = "2.17"
+
+[tasks.fmt]
+description = "Format the code"
+run = "cargo fmt --all"
+
+[tasks.lint]
+description = "Check formatting and run Clippy, with warnings as errors"
+run = [
+    "cargo fmt --all -- --check",
+    "cargo clippy --locked --all-targets --all-features -- -D warnings",
+]
+
+[tasks.test]
+description = "Run the tests"
+run = "cargo test --locked --all-features"
+
+[tasks.check]
+description = "Run what CI runs: formatting, Clippy and the tests"
+run = [
+    "cargo fmt --all -- --check",
+    "cargo clippy --locked --all-targets --all-features -- -D warnings",
+    "cargo test --locked --all-features",
+]
+
+[tasks.install]
+description = "Install ruff-extras from this checkout"
+run = "cargo install --path . --locked"
