@@ -459,6 +459,9 @@ struct StringNames<'a> {
     parameters: &'a HashSet<String>,
     /// All local names, which are not constants of the module.
     locals: &'a HashSet<String>,
+    /// The lists of strings held by local names, and by names of the module.
+    lists: &'a HashMap<String, Vec<Vec<Part>>>,
+    module_lists: &'a HashMap<String, Vec<Vec<Part>>>,
 }
 
 /// The pieces of a string expression at the top level of a module.
@@ -469,6 +472,8 @@ fn constant_parts(expr: &Expr) -> Vec<Part> {
             strings: &HashMap::new(),
             parameters: &HashSet::new(),
             locals: &HashSet::new(),
+            lists: &HashMap::new(),
+            module_lists: &HashMap::new(),
         },
     )
 }
@@ -557,6 +562,26 @@ fn string_parts(expr: &Expr, names: StringNames) -> Vec<Part> {
                 _ => vec![Part::Wildcard],
             },
         },
+        // `paths[0]` is that string of a list of strings, and `paths[index]` any of them.
+        Expr::Subscript(subscript) => {
+            let elements = match &*subscript.value {
+                Expr::Name(list) => {
+                    let list = list.id.as_str();
+                    let of_module = (!names.locals.contains(list))
+                        .then(|| names.module_lists.get(list))
+                        .flatten();
+                    names.lists.get(list).or(of_module)
+                }
+                _ => None,
+            };
+            match (elements, literal_index(subscript)) {
+                (Some(elements), Some(index)) => {
+                    elements.get(index).cloned().unwrap_or(vec![Part::Wildcard])
+                }
+                (Some(elements), None) => vec![Part::OneOf(elements.clone())],
+                (None, _) => vec![Part::Wildcard],
+            }
+        }
         _ => vec![Part::Wildcard],
     }
 }
@@ -726,6 +751,8 @@ fn router_from_call(call: &ExprCall, hidden: &HashSet<String>) -> Option<Router>
                     strings: &HashMap::new(),
                     parameters: &HashSet::new(),
                     locals: hidden,
+                    lists: &HashMap::new(),
+                    module_lists: &HashMap::new(),
                 },
             )
         })
@@ -872,13 +899,27 @@ impl<'ast> Visitor<'ast> for LoopedNames {
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
-        if let Expr::Name(name) = expr {
-            match name.ctx {
+        match expr {
+            Expr::Name(name) => match name.ctx {
                 ExprContext::Load => {
                     self.used.insert(name.id.to_string());
                 }
                 _ => *self.assignments.entry(name.id.to_string()).or_default() += 1,
+            },
+            // Reading an element, as in `paths[0]`, leaves what the name holds as it is.
+            Expr::Subscript(subscript)
+                if subscript.ctx == ExprContext::Load && subscript.value.is_name_expr() =>
+            {
+                return self.visit_expr(&subscript.slice);
             }
+            // So does `len(paths)`.
+            Expr::Call(call) => {
+                let is_len = matches!(&*call.func, Expr::Name(name) if name.id.as_str() == "len");
+                if let (true, [Expr::Name(_)]) = (is_len, &*call.arguments.args) {
+                    return;
+                }
+            }
+            _ => {}
         }
         visitor::walk_expr(self, expr);
     }
@@ -930,6 +971,8 @@ impl Scanner<'_> {
                 strings: &self.strings,
                 parameters: &self.parameters,
                 locals: &self.scope.locals,
+                lists: &self.string_lists,
+                module_lists: &self.info.string_lists,
             },
         )
     }
@@ -1446,7 +1489,9 @@ impl Scanner<'_> {
         }
     }
 
-    /// The strings in `value`, when it is a list, tuple or set of strings written out.
+    /// The strings in `value`, when it is a list, tuple or set of strings written out. Some
+    /// of them may be names of the module or attributes, like `BASE` and `urls.BASE`, as
+    /// long as one is written out.
     fn string_list(&self, value: &Expr) -> Option<Vec<Vec<Part>>> {
         let elements = match value {
             Expr::List(list) => &list.elts,
@@ -1454,7 +1499,11 @@ impl Scanner<'_> {
             Expr::Set(set) => &set.elts,
             _ => return None,
         };
-        (!elements.is_empty() && elements.iter().all(is_string_expr)).then(|| {
+        let is_string = |element: &Expr| {
+            is_string_expr(element)
+                || attribute_path(element).is_some_and(|(name, _)| !self.candidates.contains(&name))
+        };
+        (elements.iter().any(is_string_expr) && elements.iter().all(is_string)).then(|| {
             elements
                 .iter()
                 .map(|element| self.string_parts(element))
@@ -1462,18 +1511,84 @@ impl Scanner<'_> {
         })
     }
 
-    /// Record that `name` is each of `strings` in turn, as the variable of a loop over them.
-    fn loop_over(&mut self, name: &str, strings: Vec<Vec<Part>>) {
-        let parts = match strings.as_slice() {
-            [parts] => parts.clone(),
-            _ => vec![Part::OneOf(strings)],
+    /// Record that `name` is assigned the string made of `parts`, returning what it may be.
+    /// A name assigned more than once is any of the strings it is assigned.
+    fn assign_string(&mut self, name: &str, parts: Vec<Part>) -> Vec<Part> {
+        let options = |parts: Vec<Part>| match <[Part; 1]>::try_from(parts) {
+            Ok([Part::OneOf(options)]) => options,
+            Ok([part]) => vec![vec![part]],
+            Err(parts) => vec![parts],
         };
-        // A name that is also assigned something else is not known.
-        let parts = match self.strings.get(name) {
-            Some(known) if *known != parts => vec![Part::Wildcard],
+        let parts = match self.strings.remove(name) {
+            Some(known) if known != parts => {
+                let mut all = options(known);
+                for option in options(parts) {
+                    if !all.contains(&option) {
+                        all.push(option);
+                    }
+                }
+                vec![Part::OneOf(all)]
+            }
             _ => parts,
         };
-        self.strings.insert(name.to_string(), parts);
+        self.strings.insert(name.to_string(), parts.clone());
+        parts
+    }
+
+    /// Record that `name` is each of `strings` in turn, as the variable of a loop over them.
+    fn loop_over(&mut self, name: &str, strings: Vec<Vec<Part>>) {
+        let parts = match <[Vec<Part>; 1]>::try_from(strings) {
+            Ok([parts]) => parts,
+            Err(strings) => vec![Part::OneOf(strings)],
+        };
+        self.assign_string(name, parts);
+    }
+
+    /// Handle a loop over `iterated` with the variables in `target`. Looping over values
+    /// written out assigns each of them in turn: `for session in (owner, viewer):` names
+    /// each of the clients, `for session, user in ((owner, bob), (viewer, alice)):` the
+    /// clients in the pairs, and `for path in ("/a", "/b"):` each of the strings.
+    fn iterate(&mut self, target: &Expr, iterated: &Expr) {
+        let values = match iterated {
+            Expr::Tuple(tuple) => Some(&tuple.elts),
+            Expr::List(list) => Some(&list.elts),
+            _ => None,
+        };
+        // The strings looped over: written out, or held by a name that is only assigned
+        // them.
+        let strings = match iterated {
+            Expr::Name(list) => {
+                let list = list.id.as_str();
+                let of_module = (!self.scope.locals.contains(list))
+                    .then(|| self.info.string_lists.get(list))
+                    .flatten();
+                self.string_lists.get(list).or(of_module).cloned()
+            }
+            iterated => self.string_list(iterated),
+        };
+        match (target, values, strings) {
+            (Expr::Name(target), _, Some(strings)) => {
+                self.loop_over(target.id.as_str(), strings);
+            }
+            (Expr::Name(target), Some(values), None) => {
+                for value in values {
+                    self.bind(target.id.as_str(), value);
+                }
+            }
+            (
+                Expr::Tuple(ExprTuple { elts, .. }) | Expr::List(ExprList { elts, .. }),
+                Some(values),
+                _,
+            ) if elts.iter().all(Expr::is_name_expr) => {
+                for value in values {
+                    self.unpack(elts, value);
+                }
+            }
+            (target, _, _) => {
+                self.visit_expr(target);
+                self.visit_expr(iterated);
+            }
+        }
     }
 
     /// Record an expression that may be a client and is not assigned to a name.
@@ -1515,37 +1630,53 @@ impl Scanner<'_> {
                     self.routers.insert(name.to_string(), router);
                 }
                 // The call may return a string.
-                let parts = if self.strings.contains_key(name) {
-                    vec![Part::Wildcard]
-                } else {
-                    self.string_parts(value)
-                };
+                let parts = self.string_parts(value);
                 if let Some(expr) = self.call(call) {
                     self.assign(name, expr);
                 }
-                self.strings.insert(name.to_string(), parts);
+                self.assign_string(name, parts);
             }
             Expr::Name(other) if self.is_candidate(other.id.as_str()) => {
+                // The name may hold a string as well as a client.
+                let parts = self.string_parts(value);
                 self.assign(name, ClientExpr::Name(other.id.to_string()));
+                self.assign_string(name, parts);
             }
-            Expr::Tuple(_) | Expr::Subscript(_) => {
+            // `first = paths[0]` may be a string of a list.
+            Expr::Subscript(_) => {
+                let parts = self.string_parts(value);
                 if let Some(expr) = self.value(value) {
                     self.assign(name, expr);
                 }
+                self.assign_string(name, parts);
+            }
+            Expr::Tuple(_) => {
+                if let Some(expr) = self.value(value) {
+                    self.assign(name, expr);
+                }
+                self.assign_unknown_string(name);
             }
             value if is_string_expr(value) => {
-                let parts = if self.strings.contains_key(name) {
-                    // Assigned more than once.
-                    vec![Part::Wildcard]
-                } else {
-                    self.string_parts(value)
-                };
+                let parts = self.string_parts(value);
+                let parts = self.assign_string(name, parts);
                 if self.is_module() {
-                    self.info.constants.insert(name.to_string(), parts.clone());
+                    self.info.constants.insert(name.to_string(), parts);
                 }
-                self.strings.insert(name.to_string(), parts);
             }
-            value => self.visit_expr(value),
+            value => {
+                self.visit_expr(value);
+                self.assign_unknown_string(name);
+            }
+        }
+    }
+
+    /// Record that a name holding strings is assigned something that is not known.
+    fn assign_unknown_string(&mut self, name: &str) {
+        if self.strings.contains_key(name) {
+            let parts = self.assign_string(name, vec![Part::Wildcard]);
+            if self.is_module() {
+                self.info.constants.insert(name.to_string(), parts);
+            }
         }
     }
 
@@ -1581,50 +1712,8 @@ impl<'ast> Visitor<'ast> for Scanner<'_> {
                 }
                 value => self.visit_expr(value),
             },
-            // `for session in (owner, viewer):` names each of the clients in turn.
-            // Looping over values written out assigns each of them in turn:
-            // `for session in (owner, viewer):` names each of the clients, and
-            // `for session, user in ((owner, bob), (viewer, alice)):` the clients in the pairs.
             Stmt::For(for_stmt) => {
-                let values = match &*for_stmt.iter {
-                    Expr::Tuple(tuple) => Some(&tuple.elts),
-                    Expr::List(list) => Some(&list.elts),
-                    _ => None,
-                };
-                // The strings looped over: written out, or held by a name that is only
-                // assigned them.
-                let strings = match &*for_stmt.iter {
-                    Expr::Name(list) => {
-                        let list = list.id.as_str();
-                        let of_module = (!self.scope.locals.contains(list))
-                            .then(|| self.info.string_lists.get(list))
-                            .flatten();
-                        self.string_lists.get(list).or(of_module).cloned()
-                    }
-                    iterated => self.string_list(iterated),
-                };
-                match (&*for_stmt.target, values) {
-                    (Expr::Name(target), _) if strings.is_some() => {
-                        self.loop_over(target.id.as_str(), strings.unwrap_or_default());
-                    }
-                    (Expr::Name(target), Some(values)) => {
-                        for value in values {
-                            self.bind(target.id.as_str(), value);
-                        }
-                    }
-                    (
-                        Expr::Tuple(ExprTuple { elts, .. }) | Expr::List(ExprList { elts, .. }),
-                        Some(values),
-                    ) if elts.iter().all(Expr::is_name_expr) => {
-                        for value in values {
-                            self.unpack(elts, value);
-                        }
-                    }
-                    (target, _) => {
-                        self.visit_expr(target);
-                        self.visit_expr(&for_stmt.iter);
-                    }
-                }
+                self.iterate(&for_stmt.target, &for_stmt.iter);
                 self.visit_body(&for_stmt.body);
                 self.visit_body(&for_stmt.orelse);
             }
@@ -1737,6 +1826,33 @@ impl<'ast> Visitor<'ast> for Scanner<'_> {
                         }
                     }
                     other => self.visit_expr(other),
+                }
+            }
+            // The loops of a comprehension assign their variables like those of statements.
+            Expr::ListComp(_) | Expr::SetComp(_) | Expr::Generator(_) | Expr::DictComp(_) => {
+                let (generators, elements): (&[ruff_python_ast::Comprehension], Vec<&Expr>) =
+                    match expr {
+                        Expr::ListComp(list) => (&list.generators, vec![&list.elt]),
+                        Expr::SetComp(set) => (&set.generators, vec![&set.elt]),
+                        Expr::Generator(generator) => (&generator.generators, vec![&generator.elt]),
+                        Expr::DictComp(dict) => (
+                            &dict.generators,
+                            dict.key
+                                .as_deref()
+                                .into_iter()
+                                .chain([&*dict.value])
+                                .collect(),
+                        ),
+                        _ => (&[], Vec::new()),
+                    };
+                for generator in generators {
+                    self.iterate(&generator.target, &generator.iter);
+                    for condition in &generator.ifs {
+                        self.visit_expr(condition);
+                    }
+                }
+                for element in elements {
+                    self.visit_expr(element);
                 }
             }
             // An element of a tuple, like `pair[0]`, used in a way that is not followed.
@@ -3795,6 +3911,9 @@ changed.append('/b')
 passed = ['/a']
 twice = ['/a']
 twice = ['/b']
+read = ['/a']
+first = read[0]
+count = len(read)
 for path in paths:
     send(path)
 urls = [path for path in paths]
@@ -3807,8 +3926,9 @@ send(passed)
         let parsed = parse_unchecked_source(source, PySourceType::Python);
         let mut names: Vec<_> = LoopedNames::of(&parsed.syntax().body).into_iter().collect();
         names.sort_unstable();
-        // `path` is assigned by every loop, and `urls` is never used.
-        assert_eq!(names, ["paths", "urls"]);
+        // `path` is assigned by every loop, and reading `read[0]` and `len(read)` leaves
+        // `read` as it is. `count`, `first` and `urls` are never used.
+        assert_eq!(names, ["count", "first", "paths", "read", "urls"]);
     }
 
     #[test]

@@ -476,6 +476,40 @@ fn requests_of_parametrized_tests_match_each_value() {
 }
 
 #[test]
+fn clients_and_urls_are_followed_through_comprehensions() {
+    // `[await client.get(TAGS) for client in (base_client, base_client)]`
+    assert_eq!(
+        apps("shop/items.py", 28),
+        [
+            "shop_tests/urls.py::test_comprehension",
+            "shop_tests/urls.py::test_constant_in_list"
+        ]
+    );
+}
+
+#[test]
+fn a_name_assigned_several_urls_is_any_of_them() {
+    // `test_constant_in_list` loops over `(TAGS, "/items/1/price")` with `path`, a constant
+    // of the module among the strings, and assigns `path = "/items/1/stock"` afterwards.
+    // `test_indexed_list` loops over a list of the price and stock URLs, which it also reads
+    // with `paths[0]` and `len(paths)`.
+    let both = [
+        "shop_tests/urls.py::test_constant_in_list",
+        "shop_tests/urls.py::test_indexed_list",
+    ];
+    assert_eq!(apps("shop/items.py", 33), both);
+    assert_eq!(apps("shop/items.py", 38), both);
+    // None of them requests a route that cannot be told.
+    for line in [8, 13, 18, 23] {
+        let selected = apps("shop/items.py", line);
+        assert!(
+            selected.iter().all(|test| !test.contains("urls.py")),
+            "{selected:?}"
+        );
+    }
+}
+
+#[test]
 fn tuples_with_clients_used_in_other_ways_may_request_anything() {
     // `sessions = [session]`, where the `session` fixture returns `client, "secret"`.
     let (result, node_ids) = affected_by_line("fastapi_apps", "admin/__init__.py", 13);
@@ -544,7 +578,7 @@ fn clients_sending_requests_over_the_network_are_not_followed() {
 fn methods_of_client_classes_affect_the_tests_calling_them() {
     let (result, node_ids) = affected_by_line("fastapi_apps", "lib/testing.py", 14);
     // The method is part of the class, which every test with a client depends on.
-    assert_eq!(node_ids.len(), 7);
+    assert_eq!(node_ids.len(), 8);
     let patch = result
         .tests
         .iter()

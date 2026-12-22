@@ -21,3 +21,18 @@ def delete_item(item_id: int):
 @router.put("/{item_id}")
 def put_item(item_id: int):
     return {"id": item_id, "replaced": True}
+
+
+@router.get("/{item_id}/tags")
+def read_tags(item_id: int):
+    return []
+
+
+@router.get("/{item_id}/price")
+def read_price(item_id: int):
+    return 1
+
+
+@router.get("/{item_id}/stock")
+def read_stock(item_id: int):
+    return 2

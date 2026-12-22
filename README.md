@@ -444,7 +444,7 @@ def test_read_item(client):
   subclasses in the workspace. Clients created without those send their requests over the
   network, to other services, and are not followed. A client is followed from where it is
   created: through assignments (also by `with ... as`, `for ... in (a, b)` and
-  `for client, user in ((a, bob), (b, alice))`), fixtures
+  `for client, user in ((a, bob), (b, alice))`, in statements and comprehensions), fixtures
   returning or yielding it, functions it is passed to and returned from, `cast`, and methods
   returning a client such as `client.with_token(token)`. A client in a tuple is followed too,
   when a fixture or function returns `client, token` and the tuple is unpacked, as in
@@ -455,10 +455,11 @@ def test_read_item(client):
   `request`, `stream` and `websocket_connect` on a client. A request depends on the handlers
   of the routes its method and URL match. URLs can be string literals, f-strings,
   concatenations, `str.format` calls and `url_path_for("name")`, and may use string constants,
-  local variables, and functions returning such a string, like `item_url(item_id)`. The
-  variable of a loop over strings is each of them in turn, when the strings are written out
-  in the loop, or in a list that a name is assigned once and that is only looped over:
-  `paths = ["/a", "/b"]` and `for path in paths:`. So is a parameter given strings by
+  local variables, and functions returning such a string, like `item_url(item_id)`. A name
+  assigned more than one string is any of them. The variable of a loop over strings, also in
+  a comprehension, is each of them in turn, when the strings are written out in the loop, or
+  in a list that a name is assigned once and that is only looped over and read:
+  `paths = ["/a", BASE]`, `for path in paths:` and `paths[0]`. So is a parameter given strings by
   `@pytest.mark.parametrize`, when they are written out in the decorator. A request can also
   be sent with `getattr(client, method)(url)`, when `method` is such a parameter or variable
   and each of its values is one of the methods above. Values that are not known match any
