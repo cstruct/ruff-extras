@@ -17,9 +17,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
-  # Nightly is required by #![feature(extend_one)]. Keep in sync with release.yml and
-  # rust-toolchain.toml.
-  RUSTUP_TOOLCHAIN: nightly-2026-12-22
 
 jobs:
   test:
@@ -38,8 +35,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --no-self-update
+      # The tools in mise.toml: the Rust toolchain pinned in rust-toolchain.toml, and prek. The
+      # toolchain is a link to the one rustup installs, which the cache of the action would
+      # not hold.
+      - name: Install tools
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache: false
+
+      - name: Install rustfmt and Clippy
+        if: runner.os == 'Linux'
+        run: rustup component add rustfmt clippy
 
       - name: Cache Cargo dependencies and build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -48,17 +54,13 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ci-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          key: ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
-            ci-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-
+            ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
 
-      - name: Check formatting
+      - name: Check formatting and lint
         if: runner.os == 'Linux'
-        run: cargo fmt --all -- --check
-
-      - name: Lint
-        if: runner.os == 'Linux'
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        run: mise run lint
 
       - name: Run tests
-        run: cargo test --locked --all-features
+        run: mise run test

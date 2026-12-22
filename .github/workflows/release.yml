@@ -14,8 +14,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
-  # Keep in sync with ci.yml and rust-toolchain.toml.
-  RUSTUP_TOOLCHAIN: nightly-2026-12-22
 
 jobs:
   validate:
@@ -81,8 +79,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET" --no-self-update
+      # The tools in mise.toml, with the Rust toolchain pinned in rust-toolchain.toml.
+      - name: Install tools
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache: false
+
+      - name: Install the Rust target
+        run: rustup target add "$TARGET"
 
       - name: Cache Cargo dependencies and build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -91,9 +95,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: release-${{ matrix.os }}-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          key: release-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
-            release-${{ matrix.os }}-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-
+            release-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Build release binary
         run: cargo build --locked --release --bin ruff-extras --target "$TARGET"

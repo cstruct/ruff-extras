@@ -27,9 +27,8 @@ Windows CI and release binaries are currently disabled because several integrati
 on that platform.
 The project requires nightly Rust. `rust-toolchain.toml` pins `nightly-2026-12-22`, which
 `cargo` then uses for everything run inside the repository, the git hooks included. mise
-reads the toolchain from that file too. CI and
-release builds name the same toolchain. Keep the versions in `rust-toolchain.toml` and both
-workflows in sync when updating them.
+reads the toolchain from that file too, and the CI and release workflows install their tools
+with mise, so that file is the one place to change it. CI runs the `lint` and `test` tasks.
 
 ## Releasing
 
